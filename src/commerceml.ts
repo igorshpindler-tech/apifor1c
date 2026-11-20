@@ -1,5 +1,5 @@
 import { SaxesParser } from 'saxes';
-import type { CatalogEntry, CatalogPrice, CatalogProperty, PriceType } from './catalog.ts';
+import type { CatalogEntry, CatalogPrice, CatalogProperty, CatalogStock, PriceType } from './catalog.ts';
 import { RequestError } from './errors.ts';
 
 const namespace = 'urn:1C.ru:commerceml_210';
@@ -21,6 +21,7 @@ export interface OffersImport {
   productIds: string[];
   priceTypes: PriceType[];
   prices: (CatalogPrice & { productId: string; variantId: string | null })[];
+  stock: (CatalogStock & { productId: string; variantId: string | null })[];
 }
 export type CommerceMlImport = CatalogImport | OffersImport;
 
@@ -246,6 +247,7 @@ function parseOffers(root: Element): OffersImport {
   const identities = new Set<string>();
   const productIds = new Set<string>();
   const publishedPrices: OffersImport['prices'] = [];
+  const stock: OffersImport['stock'] = [];
   for (const offer of offers.children) {
     onlyChildren(offer, ['Ид', 'Наименование', 'БазоваяЕдиница', 'Артикул', 'ХарактеристикиТовара', 'ЗначенияСвойств', 'Цены', 'Количество', 'Картинка', 'Штрихкод']);
     const id = value(offer, 'Ид');
@@ -256,8 +258,12 @@ function parseOffers(root: Element): OffersImport {
     value(offer, 'Наименование', 1000);
     const unit = child(offer, 'БазоваяЕдиница');
     const unitId = attribute(unit, 'Код', 64);
-    attribute(unit, 'НаименованиеПолное');
-    if (offer.children.some(node => node.name === 'Количество')) decimal(offer, 'Количество');
+    const unitName = attribute(unit, 'НаименованиеПолное');
+    if (optionalChild(offer, 'Количество')) {
+      // Пользователь подтвердил: резервы и исключение магазинов уже учтены в УНФ.
+      const quantity = decimal(offer, 'Количество');
+      stock.push({ productId: parts[0]!, variantId: parts[1] ?? null, quantity, unitId, unitName });
+    }
     if (offer.children.some(node => node.name === 'Цены')) {
       const prices = child(offer, 'Цены');
       onlyChildren(prices, ['Цена']);
@@ -280,5 +286,5 @@ function parseOffers(root: Element): OffersImport {
       }
     }
   }
-  return { kind: 'offers', catalogId, productIds: [...productIds], priceTypes, prices: publishedPrices };
+  return { kind: 'offers', catalogId, productIds: [...productIds], priceTypes, prices: publishedPrices, stock };
 }

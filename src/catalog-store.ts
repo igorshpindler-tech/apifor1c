@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import type { CatalogImage, CatalogItem, CatalogPricing, PriceType, PublishedPrice } from './catalog.ts';
+import type { CatalogImage, CatalogItem, CatalogPricing, PriceType, PublishedPrice, PublishedStock } from './catalog.ts';
 import { catalogImageUrl, prepareCatalog } from './catalog.ts';
 import { catalogImage } from './catalog-images.ts';
 import type { ImageData } from './catalog-images.ts';
@@ -8,7 +8,7 @@ import { RequestError } from './errors.ts';
 
 // Общая публичная граница: обмен публикует, портал и проверки читают тот же контракт.
 export function createCatalogStore(databasePath = ':memory:', prepared: readonly CatalogItem[] = [],
-  preparedData: { images?: ReadonlyMap<string, ImageData>; pricing?: CatalogPricing } = {}) {
+  preparedData: { images?: ReadonlyMap<string, ImageData>; pricing?: CatalogPricing; stock?: readonly PublishedStock[] } = {}) {
   const database = new DatabaseSync(databasePath);
   database.exec(`
     CREATE TABLE IF NOT EXISTS published_catalog (id INTEGER PRIMARY KEY CHECK(id = 1), source_id TEXT NOT NULL);
@@ -31,9 +31,18 @@ export function createCatalogStore(databasePath = ':memory:', prepared: readonly
       product_id TEXT NOT NULL, variant_id TEXT NOT NULL, unit_id TEXT NOT NULL, type_id TEXT NOT NULL,
       data_json TEXT NOT NULL, PRIMARY KEY(product_id, variant_id, unit_id, type_id)
     );
+    CREATE TABLE IF NOT EXISTS catalog_stock (
+      product_id TEXT NOT NULL, variant_id TEXT NOT NULL, unit_id TEXT NOT NULL,
+      data_json TEXT NOT NULL, PRIMARY KEY(product_id, variant_id, unit_id)
+    );
   `);
   const sourceId = () => database.prepare('SELECT source_id FROM published_catalog WHERE id = 1').get()?.source_id;
   return {
+    readStock(): PublishedStock[] {
+      if (sourceId() === undefined) return structuredClone([...(preparedData.stock ?? [])]);
+      return database.prepare('SELECT data_json FROM catalog_stock ORDER BY product_id, variant_id, unit_id').all()
+        .map(row => JSON.parse(String(row.data_json)) as PublishedStock);
+    },
     readPricing(): CatalogPricing {
       if (sourceId() === undefined) return structuredClone(preparedData.pricing ?? { priceTypes: [], prices: [] });
       return {
@@ -92,6 +101,8 @@ export function createCatalogStore(databasePath = ':memory:', prepared: readonly
             ON CONFLICT(type_id) DO UPDATE SET data_json=excluded.data_json`);
           const savePrice = database.prepare(`INSERT INTO catalog_prices VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(product_id, variant_id, unit_id, type_id) DO UPDATE SET data_json=excluded.data_json`);
+          const saveStock = database.prepare(`INSERT INTO catalog_stock VALUES (?, ?, ?, ?)
+            ON CONFLICT(product_id, variant_id, unit_id) DO UPDATE SET data_json=excluded.data_json`);
           const tax = database.prepare('SELECT vat_rate FROM catalog_product_taxes WHERE product_id = ?');
           for (const type of batch.priceTypes) saveType.run(type.id, JSON.stringify(type));
           for (const price of batch.prices) {
@@ -100,6 +111,10 @@ export function createCatalogStore(databasePath = ':memory:', prepared: readonly
               ? { included: price.vat?.included ?? null, rate: rate == null ? null : String(rate) } : null;
             savePrice.run(price.productId, price.variantId ?? '', price.unitId, price.priceTypeId,
               JSON.stringify({ ...price, vat, updatedAt } satisfies PublishedPrice));
+          }
+          for (const stock of batch.stock) {
+            saveStock.run(stock.productId, stock.variantId ?? '', stock.unitId,
+              JSON.stringify({ ...stock, updatedAt } satisfies PublishedStock));
           }
           database.exec('COMMIT');
         } catch (error) {

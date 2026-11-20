@@ -40,18 +40,43 @@ export interface PublishedPrice extends CatalogPrice {
 
 export interface CatalogPricing { priceTypes: PriceType[]; prices: PublishedPrice[] }
 
+export interface CatalogStock { quantity: string; unitId: string; unitName: string }
+
+export interface PublishedStock extends CatalogStock {
+  productId: string;
+  variantId: string | null;
+  updatedAt: string;
+}
+
+type CatalogIdentity = Pick<PublishedStock, 'productId' | 'variantId' | 'unitId'>;
+
+const identity = (entry: CatalogIdentity) =>
+  JSON.stringify([entry.productId, entry.variantId, entry.unitId]);
+
+function uniqueCatalogIndex<T extends CatalogIdentity>(entries: readonly T[]) {
+  const index = new Map<string, T | null>();
+  for (const entry of entries) {
+    const key = identity(entry);
+    index.set(key, index.has(key) ? null : entry);
+  }
+  return index;
+}
+
+export function stockCatalog(items: readonly CatalogItem[], stock: readonly PublishedStock[]): CatalogItem[] {
+  const quantities = uniqueCatalogIndex(stock);
+  return items.map(item => {
+    const match = quantities.get(identity({ ...item, unitId: item.unit.id }));
+    if (!match) return { ...item, availableStock: null, updatedAt: { ...item.updatedAt, stock: null } };
+    const { productId, variantId, updatedAt, ...availableStock } = match;
+    return { ...item, availableStock, updatedAt: { ...item.updatedAt, stock: updatedAt } };
+  });
+}
+
 // Источник выбора согласован: ТипыЦен/ТипЦены с точным наименованием «Розничная».
 export function retailCatalog(items: readonly CatalogItem[], pricing: CatalogPricing): CatalogItem[] {
   const retailTypes = pricing.priceTypes.filter(type => type.name === 'Розничная');
   const typeId = retailTypes.length === 1 ? retailTypes[0]!.id : null;
-  const identity = (entry: { productId: string; variantId: string | null; unitId: string }) =>
-    JSON.stringify([entry.productId, entry.variantId, entry.unitId]);
-  const prices = new Map<string, PublishedPrice | null>();
-  for (const price of pricing.prices) {
-    if (price.priceTypeId !== typeId) continue;
-    const key = identity(price);
-    prices.set(key, prices.has(key) ? null : price);
-  }
+  const prices = uniqueCatalogIndex(pricing.prices.filter(price => price.priceTypeId === typeId));
   return items.map(item => {
     const match = prices.get(identity({ ...item, unitId: item.unit.id }));
     if (!match) return { ...item, price: null, updatedAt: { ...item.updatedAt, price: null } };
@@ -65,7 +90,7 @@ export interface CatalogItem extends CatalogEntry {
   properties: CatalogProperty[];
   images: CatalogImage[];
   price: CatalogPrice | null;
-  availableStock: { quantity: string; unitId: string } | null;
+  availableStock: CatalogStock | null;
   updatedAt: { product: string | null; price: string | null; stock: string | null };
 }
 

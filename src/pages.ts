@@ -41,6 +41,12 @@ function priceDetails(item: CatalogItem) {
     <p class="muted small">${vat}</p>`;
 }
 
+function stockDetails(item: CatalogItem) {
+  const stock = item.availableStock;
+  return stock ? `<p><strong>${escapeHtml(stock.quantity)} ${escapeHtml(stock.unitName)}</strong></p>`
+    : '<p class="muted">Нет сведений об остатке</p>';
+}
+
 export function catalogPage(items: CatalogItem[], counterparty: Counterparty, user: UserIdentity) {
   return page('Каталог', `<div class="page-heading"><div><p class="eyebrow">${escapeHtml(counterparty.name)}</p><h1>Каталог товаров</h1>
     <p class="lead">Публикуемый ассортимент компании</p></div><span class="badge">${items.some(item => item.updatedAt.product) ? 'Опубликованные товары' : 'Демонстрационные данные'}</span></div>
@@ -49,6 +55,8 @@ export function catalogPage(items: CatalogItem[], counterparty: Counterparty, us
       <p class="eyebrow">${escapeHtml(item.unit.name)}</p><h2><a href="/catalog/${encodeURIComponent(item.productId)}">${escapeHtml(item.name)}</a></h2>
       <p class="muted small">Розничная цена</p>${priceDetails(item)}
       <p class="muted small">Обновление цены: ${updateTime(item.updatedAt.price)}</p>
+      <p class="muted small">Доступный остаток</p>${stockDetails(item)}
+      <p class="muted small">Обновление остатка: ${updateTime(item.updatedAt.stock)}</p>
       <p class="muted small">Обновление товара: ${updateTime(item.updatedAt.product)}</p><a class="card-link" href="/catalog/${encodeURIComponent(item.productId)}">Открыть карточку</a></article>`).join('') || '<p class="empty">Опубликованных товаров пока нет.</p>'}</div>`, user);
 }
 
@@ -61,7 +69,8 @@ export function productPage(item: CatalogItem, counterparty: Counterparty, user:
       <figcaption>Фото ${index + 1} из ${item.images.length}</figcaption></figure></a>`).join('')}</div>` : '<p class="muted spaced">Фотографии не переданы</p>'}</section>
     <div class="stack"><section class="panel"><h2>Описание</h2>${item.description !== null ? `<p class="product-description spaced">${escapeHtml(item.description)}</p>` : '<p class="muted spaced">Описание не передано</p>'}</section>
     <section class="panel detail"><h2>Сведения о товаре</h2><dl><div><dt>Единица измерения</dt><dd>${escapeHtml(item.unit.name)}</dd></div>
-    <div><dt>Розничная цена</dt><dd>${priceDetails(item)}</dd></div><div><dt>Доступный остаток</dt><dd class="muted">Нет сведений об остатке</dd></div>
+    <div><dt>Розничная цена</dt><dd>${priceDetails(item)}</dd></div><div><dt>Доступный остаток</dt><dd>${stockDetails(item)}</dd></div>
+    <div><dt>Последнее обновление остатка</dt><dd>${updateTime(item.updatedAt.stock)}</dd></div>
     <div><dt>Последнее обновление цены</dt><dd>${updateTime(item.updatedAt.price)}</dd></div>
     <div><dt>Последнее обновление товара</dt><dd>${updateTime(item.updatedAt.product)}</dd></div></dl></section>
     <section class="panel detail"><h2>Свойства</h2>${item.properties.length ? `<dl>${item.properties.map(property => `<div><dt>${escapeHtml(property.name)}</dt><dd>${property.values.map(escapeHtml).join('<br>')}</dd></div>`).join('')}</dl>` : '<p class="muted spaced">Свойства не переданы</p>'}</section></div></div>`, user);

@@ -109,8 +109,154 @@ test('Предложения публикуют цены с единицами, 
     [null, '500'], ['00000000-0000-4000-8000-000000000006', '18900'],
     ['00000000-0000-4000-8000-000000000007', '24900'], ['00000000-0000-4000-8000-000000000008', '22900'],
   ]);
-  // Базовые товары и неподтверждённые остатки не меняются при публикации цен.
+  // Базовые товары читаются отдельно от цен и остатков.
   assert.deepEqual(catalog.read(), previous);
+});
+
+test('Готовый доступный остаток УНФ публикуется после success с единицей и вариантом, без повторного вычитания резерва', async t => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await uploadImages(app, cookie);
+  await upload(app, cookie, 'import.xml', await fixture('import.xml'));
+  await completeImport(app, cookie, 'import.xml');
+  // Подтверждение пользователя: 100 физически и 30 в резерве дают уже готовые 70 в Количество.
+  // Вариация полного образца; склады отобраны УНФ (все, кроме магазинов), детализации в XML нет.
+  const xml = (await fixture('offers.xml')).toString('utf8').replace('<Количество>102.5</Количество>', '<Количество>70</Количество>');
+  await upload(app, cookie, 'offers.xml', xml);
+  const path = endpoint + 'import&filename=offers.xml';
+  const progress = await app.request(path, { headers: { Cookie: cookie } });
+  assert.match(await progress.text(), /^progress\n/);
+  assert.deepEqual(catalog.readStock(), []);
+  assert.equal(await (await app.request(path, { headers: { Cookie: cookie } })).text(), 'success\n');
+  const stock = catalog.readStock();
+  assert.deepEqual(stock.map(entry => [entry.productId, entry.variantId, entry.quantity, entry.unitId, entry.unitName]), [
+    ['00000000-0000-4000-8000-000000000002', null, '70', '625', 'Лист'],
+    ['00000000-0000-4000-8000-000000000003', null, '96.4', '166', 'Килограмм'],
+    ['00000000-0000-4000-8000-000000000004', null, '0', '796', 'Штука'],
+    ['00000000-0000-4000-8000-000000000004', '00000000-0000-4000-8000-000000000006', '16', '796', 'Штука'],
+    ['00000000-0000-4000-8000-000000000004', '00000000-0000-4000-8000-000000000007', '1', '796', 'Штука'],
+    ['00000000-0000-4000-8000-000000000004', '00000000-0000-4000-8000-000000000008', '24', '796', 'Штука'],
+  ]);
+  assert.ok(stock.every(entry => Number.isFinite(Date.parse(entry.updatedAt))));
+  assert.equal(await (await app.request(path, { headers: { Cookie: cookie } })).text(), 'success\n');
+  assert.deepEqual(catalog.readStock(), stock);
+});
+
+test('Изменённый доступный остаток и ноль обновляют только своё время; пропуск количества и повтор import сохраняют его', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-21T09:00:00Z').getTime() });
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await uploadImages(app, cookie);
+  await upload(app, cookie, 'import.xml', await fixture('import.xml'));
+  await completeImport(app, cookie, 'import.xml');
+  const products = catalog.read();
+  const xml = (await fixture('offers.xml')).toString('utf8').replace('<Количество>102.5</Количество>', '<Количество>70</Количество>');
+  await upload(app, cookie, 'offers.xml', xml);
+  await completeImport(app, cookie, 'offers.xml');
+  const prices = catalog.readPricing();
+  const previous = catalog.readStock();
+  const offer = xml.match(/<Предложение>[\s\S]*?<\/Предложение>/)![0].replace(/<Цены>[\s\S]*?<\/Цены>/, '');
+  // Синтетические изменения полного пакета: новая доступность, ноль, затем пропуск поля.
+  // Формат частичного пакета true по-прежнему зависит от образцов № 4.
+  for (const quantity of ['50.2500', '0', null]) {
+    t.mock.timers.tick(60_000);
+    const before = catalog.readStock();
+    const updated = offer.replace('<Количество>70</Количество>', quantity === null ? '' : `<Количество>${quantity}</Количество>`);
+    await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+    await upload(app, cookie, 'offers.xml', xml.replace(/<Предложения>[\s\S]*?<\/Предложения>/, `<Предложения>${updated}</Предложения>`));
+    const path = endpoint + 'import&filename=offers.xml';
+    assert.match(await (await app.request(path, { headers: { Cookie: cookie } })).text(), /^progress\n/);
+    assert.deepEqual(catalog.readStock(), before);
+    assert.equal(await (await app.request(path, { headers: { Cookie: cookie } })).text(), 'success\n');
+    const after = catalog.readStock();
+    if (quantity === null) assert.deepEqual(after, before);
+    else assert.deepEqual(after[0], { ...previous[0], quantity, updatedAt: new Date().toISOString() });
+    assert.deepEqual(after.slice(1), previous.slice(1));
+    assert.deepEqual(catalog.readPricing(), prices);
+    assert.deepEqual(catalog.read(), products);
+    t.mock.timers.tick(1_000);
+    assert.equal(await (await app.request(path, { headers: { Cookie: cookie } })).text(), 'success\n');
+    assert.deepEqual(catalog.readStock(), after);
+  }
+});
+
+test('Ошибочные количество, ссылки, складская детализация и неподтверждённый частичный пакет сохраняют остатки и цены', async t => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await uploadImages(app, cookie);
+  await upload(app, cookie, 'import.xml', await fixture('import.xml'));
+  await completeImport(app, cookie, 'import.xml');
+  const xml = (await fixture('offers.xml')).toString('utf8');
+  await upload(app, cookie, 'offers.xml', xml);
+  await completeImport(app, cookie, 'offers.xml');
+  const previous = catalog.readStock();
+  const pricing = catalog.readPricing();
+  const products = catalog.read();
+  const cases = [
+    xml.replace('<Количество>24</Количество>', '<Количество>NaN</Количество>'),
+    xml.replace('<Количество>24</Количество>', '<Количество>1e3</Количество>'),
+    xml.replace('<Количество>24</Количество>', '<Количество>24,5</Количество>'),
+    xml.replace('<Количество>24</Количество>', '<Количество />'),
+    xml.replace('<Количество>24</Количество>', '<Количество>24</Количество><Количество>25</Количество>'),
+    xml.replace('<Количество>24</Количество>', '<Количество>24</Количество><Склад ИдСклада="магазин" КоличествоНаСкладе="999" />'),
+    xml.replace('СодержитТолькоИзменения="false"', 'СодержитТолькоИзменения="true"'),
+    xml.replace('<Ид>00000000-0000-4000-8000-000000000002</Ид>', '<Ид>unknown-product</Ид>'),
+  ];
+  for (const data of cases) {
+    await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+    await upload(app, cookie, 'offers.xml', data.replace('<ЦенаЗаЕдиницу>150</ЦенаЗаЕдиницу>', '<ЦенаЗаЕдиницу>999</ЦенаЗаЕдиницу>'));
+    let response = await app.request(endpoint + 'import&filename=offers.xml', { headers: { Cookie: cookie } });
+    if (response.status === 200) {
+      assert.match(await response.text(), /^progress\n/);
+      response = await app.request(endpoint + 'import&filename=offers.xml', { headers: { Cookie: cookie } });
+    }
+    assert.ok(response.status === 422 || response.status === 409);
+    assert.match(await response.text(), /^failure\n/);
+    assert.deepEqual(catalog.readStock(), previous);
+    assert.deepEqual(catalog.readPricing(), pricing);
+    assert.deepEqual(catalog.read(), products);
+  }
+});
+
+test('Обмен сохраняет точное количество в разных единицах раздельно, а изначально отсутствующее количество остаётся неизвестным', async t => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await uploadImages(app, cookie);
+  await upload(app, cookie, 'import.xml', await fixture('import.xml'));
+  await completeImport(app, cookie, 'import.xml');
+  const xml = (await fixture('offers.xml')).toString('utf8')
+    .replace('<Количество>102.5</Количество>', '<Количество>9007199254740993.1200</Количество>')
+    .replace('<Количество>96.4</Количество>', '');
+  await upload(app, cookie, 'offers.xml', xml);
+  await completeImport(app, cookie, 'offers.xml');
+  const previous = catalog.readStock();
+  assert.equal(previous.length, 5);
+  assert.equal(previous[0]!.quantity, '9007199254740993.1200');
+  assert.ok(!previous.some(entry => entry.productId === '00000000-0000-4000-8000-000000000003'));
+  // Контролируемая смена базовой единицы предложения в новом полном пакете.
+  const offer = xml.match(/<Предложение>[\s\S]*?<\/Предложение>/)![0]
+    .replace('Код="625" НаименованиеПолное="Лист"', 'Код="pack" НаименованиеПолное="Упаковка"')
+    .replace('<Количество>9007199254740993.1200</Количество>', '<Количество>2</Количество>');
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await upload(app, cookie, 'offers.xml', xml.replace(/<Предложения>[\s\S]*?<\/Предложения>/, `<Предложения>${offer}</Предложения>`));
+  await completeImport(app, cookie, 'offers.xml');
+  assert.deepEqual(catalog.readStock().filter(entry => entry.productId === previous[0]!.productId)
+    .map(entry => [entry.quantity, entry.unitId, entry.unitName]), [
+    ['9007199254740993.1200', '625', 'Лист'], ['2', 'pack', 'Упаковка'],
+  ]);
+  assert.deepEqual(catalog.readStock().filter(entry => entry.unitId !== 'pack'), previous);
 });
 
 test('Источник розничного вида обновляется из последнего полного пакета УНФ, старый идентификатор не остаётся активным', async t => {
@@ -482,6 +628,7 @@ test('Опубликованный контракт сохраняется по�
   const first = createCatalogStore(databasePath);
   let published;
   let pricing;
+  let stock;
   try {
     const app = await startPortal(t, { catalogStore: first, exchange: { credentials: exchangeCredentials } });
     const cookie = await beginExchange(app);
@@ -493,12 +640,14 @@ test('Опубликованный контракт сохраняется по�
     await completeImport(app, cookie, 'offers.xml');
     published = first.read();
     pricing = first.readPricing();
+    stock = first.readStock();
     await app.stop();
   } finally { first.close(); }
   const reopened = createCatalogStore(databasePath);
   try {
     assert.deepEqual(reopened.read(), published);
     assert.deepEqual(reopened.readPricing(), pricing);
+    assert.deepEqual(reopened.readStock(), stock);
     const image = published[2]!.images[0]!;
     assert.deepEqual(reopened.readImage(image.id)?.data, new Uint8Array(await fixture('import_files/image-001.jpg')));
     const app = await startPortal(t, { catalogStore: reopened, exchange: { credentials: exchangeCredentials } });
@@ -507,8 +656,9 @@ test('Опубликованный контракт сохраняется по�
     await uploadImages(app, cookie);
     await upload(app, cookie, 'import.xml', await fixture('import.xml'));
     await completeImport(app, cookie, 'import.xml');
-    // Обновление товаров не стирает цены и не обновляет их время.
+    // Обновление товаров не стирает цены/остатки и не обновляет их время.
     assert.deepEqual(reopened.readPricing(), pricing);
+    assert.deepEqual(reopened.readStock(), stock);
     assert.deepEqual(reopened.read().map(item => [item.productId, item.name, item.unit]), published.map(item => [item.productId, item.name, item.unit]));
     await app.stop();
   } finally {
