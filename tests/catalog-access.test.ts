@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { createPortal } from '../src/portal.ts';
+import { createCatalogStore } from '../src/catalog-store.ts';
 import { addCounterparty, addUser, json, loginAs, portalPassword, startPortal } from './helpers.ts';
 
 test('Без входа закрытый каталог недоступен через API', async (t) => {
@@ -60,4 +61,36 @@ test('Два контрагента видят один ассортимент, 
   }
   assert.equal((await app.request(`/api/access/users/${eastUser}/revoke`, json({}, northCookie))).status, 403);
   assert.equal((await app.request('/api/catalog', { headers: { Cookie: eastCookie } })).status, 200);
+});
+
+test('Подготовленный ассортимент после снятия товара одинаков для контрагентов, снятая карточка недоступна в API и HTML', async (t) => {
+  const remaining = {
+    productId: '00000000-0000-4000-8000-000000000003', variantId: null, name: 'Товар контрольный Б',
+    unit: { id: '166', name: 'Килограмм' }, price: null, availableStock: null,
+    updatedAt: { product: '2026-11-20T18:00:00.000Z', price: null, stock: null },
+  };
+  const removedId = '00000000-0000-4000-8000-000000000002';
+  // Подготовленное состояние каталога; CommerceML и обработчик исключения здесь не запускаются.
+  const catalog = createCatalogStore(':memory:', [remaining]);
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog });
+  const staff = await loginAs(app);
+  for (const { name, login } of [{ name: 'АО Север', login: 'north-user' }, { name: 'АО Восток', login: 'east-user' }]) {
+    const company = await addCounterparty(app, staff, name);
+    const user = await addUser(app, staff, login, company);
+    await app.request(`/api/access/users/${user}/grant`, json({}, staff));
+    const cookie = await loginAs(app, { login, password: portalPassword });
+    const list = await app.request('/api/catalog', { headers: { Cookie: cookie } });
+    assert.deepEqual((await list.json()).items, [remaining]);
+    const page = await app.request('/catalog', { headers: { Cookie: cookie } });
+    const html = await page.text();
+    assert.match(html, /Товар контрольный Б/);
+    assert.ok(!html.includes(`/catalog/${removedId}`));
+    for (const prefix of ['/api/catalog/', '/catalog/']) {
+      const missing = await app.request(prefix + removedId, { headers: { Cookie: cookie } });
+      assert.equal(missing.status, 404);
+      const card = await app.request(prefix + remaining.productId, { headers: { Cookie: cookie } });
+      assert.equal(card.status, 200);
+    }
+  }
 });

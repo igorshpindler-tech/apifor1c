@@ -157,6 +157,66 @@ test('Опубликованный контракт сохраняется по�
   }
 });
 
+test('Повторная передача того же каталога в новом сеансе сохраняет значения без дублей и обновляет время успешной обработки', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-20T18:00:00Z').getTime() });
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const xml = await fixture('import.xml');
+  const first = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: first } });
+  await upload(app, first, 'import.xml', xml);
+  await completeImport(app, first, 'import.xml');
+  const published = catalog.read();
+  assert.equal(published.length, 3);
+  t.mock.timers.tick(60_000);
+  const second = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: second } });
+  await upload(app, second, 'import.xml', xml);
+  await completeImport(app, second, 'import.xml');
+  assert.deepEqual(catalog.read(), published.map(item => ({
+    ...item, updatedAt: { ...item.updatedAt, product: '2026-11-20T18:01:00.000Z' },
+  })));
+});
+
+test('Полная выгрузка добавляет и обновляет товары после success, сохраняя идентичность и единицы остальных товаров', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-20T18:00:00Z').getTime() });
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  const xml = (await fixture('import.xml')).toString('utf8');
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await upload(app, cookie, 'import.xml', xml);
+  await completeImport(app, cookie, 'import.xml');
+  const previous = catalog.read();
+  // Контролируемая вариация полного образца: новый товар и изменение существующего.
+  const changed = xml.replaceAll('Товар контрольный А', 'Товар контрольный А — обновлён')
+    .replace('Код="625" НаименованиеПолное="Лист"', 'Код="796" НаименованиеПолное="Штука"')
+    .replace('</Товары>', `<Товар><Ид>00000000-0000-4000-8000-000000000009</Ид>
+      <Наименование>Новый товар</Наименование><БазоваяЕдиница Код="006" НаименованиеПолное="Метр"/>
+      </Товар></Товары>`);
+  t.mock.timers.tick(60_000);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await upload(app, cookie, 'import.xml', changed);
+  const pending = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+  assert.match(await pending.text(), /^progress\n/);
+  assert.deepEqual(catalog.read(), previous);
+  const completed = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+  assert.equal(await completed.text(), 'success\n');
+  const published = catalog.read();
+  assert.equal(published.length, 4);
+  assert.equal(published[0]?.name, 'Товар контрольный А — обновлён');
+  assert.deepEqual(published[0]?.unit, { id: '796', name: 'Штука' });
+  assert.equal(published[0]?.updatedAt.product, '2026-11-20T18:01:00.000Z');
+  assert.deepEqual(published.slice(1, 3), previous.slice(1, 3).map(item => ({
+    ...item, updatedAt: { ...item.updatedAt, product: '2026-11-20T18:01:00.000Z' },
+  })));
+  assert.equal(published[3]?.name, 'Новый товар');
+  assert.deepEqual(published[3]?.unit, { id: '006', name: 'Метр' });
+  assert.equal(published[3]?.updatedAt.product, '2026-11-20T18:01:00.000Z');
+});
+
 test('Сеанс принимает 162 изображения фактического комплекта и два XML без публикации изображений', async (t) => {
   const catalog = createCatalogStore();
   t.after(() => catalog.close());
