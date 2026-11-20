@@ -1,6 +1,35 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createCatalogStore } from '../src/catalog-store.ts';
 import { addCounterparty, addUser, form, json, loginAs, portalPassword, sessionCookie, staffCredentials, startPortal } from './helpers.ts';
+
+test('Подготовленный контракт опубликованного товара показывает единицу и время в API и закрытой карточке без обмена', async (t) => {
+  const product = {
+    productId: '00000000-0000-4000-8000-000000000002', variantId: null, name: 'Товар контрольный А',
+    unit: { id: '625', name: 'Лист' }, price: null, availableStock: null,
+    updatedAt: { product: '2026-11-20T18:00:00.000Z', price: null, stock: null },
+  };
+  const catalog = createCatalogStore(':memory:', [product]);
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog });
+  const staff = await loginAs(app);
+  const company = await addCounterparty(app, staff, 'АО Контроль');
+  const user = await addUser(app, staff, 'control-user', company);
+  await app.request(`/api/access/users/${user}/grant`, json({}, staff));
+  const cookie = await loginAs(app, { login: 'control-user', password: portalPassword });
+  const api = await app.request(`/api/catalog/${product.productId}`, { headers: { Cookie: cookie } });
+  assert.equal(api.status, 200);
+  assert.deepEqual((await api.json()).item, product);
+  for (const path of ['/catalog', `/catalog/${product.productId}`]) {
+    const response = await app.request(path, { headers: { Cookie: cookie } });
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /Товар контрольный А/);
+    assert.match(html, /Лист/);
+    assert.match(html, /datetime="2026-11-20T18:00:00.000Z"/);
+    assert.doesNotMatch(html, /Демонстрационные данные/);
+  }
+});
 
 test('Закрытые страницы показывают каталог и карточку только допущенному пользователю', async (t) => {
   const app = await startPortal(t);

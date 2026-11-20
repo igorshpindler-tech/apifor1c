@@ -1,0 +1,320 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { readFile, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createCatalogStore } from '../src/catalog-store.ts';
+import { addCounterparty, addUser, json, loginAs, portalPassword, startPortal } from './helpers.ts';
+import type { TestPortal } from './helpers.ts';
+
+const exchangeCredentials = { login: 'unf-exchange', password: 'test-only-exchange-password' };
+const authorization = `Basic ${Buffer.from(`${exchangeCredentials.login}:${exchangeCredentials.password}`).toString('base64')}`;
+const endpoint = '/1c_exchange.php?type=catalog&mode=';
+const fixture = (filename: string) => readFile(new URL(`./fixtures/unf-3.0.13.251/${filename}`, import.meta.url));
+
+async function beginExchange(app: TestPortal) {
+  const response = await app.request(endpoint + 'checkauth', { headers: { Authorization: authorization } });
+  assert.equal(response.status, 200);
+  const [, name, token] = (await response.text()).trim().split('\n');
+  return `${name}=${token}`;
+}
+
+async function upload(app: TestPortal, cookie: string, filename: string, data: Uint8Array | string) {
+  const response = await app.request(endpoint + `file&filename=${encodeURIComponent(filename)}`, {
+    method: 'POST', headers: { Cookie: cookie }, body: typeof data === 'string' ? data : new Uint8Array(data),
+  });
+  assert.equal(response.status, 200, await response.text());
+}
+
+async function completeImport(app: TestPortal, cookie: string, filename: string) {
+  const path = endpoint + `import&filename=${encodeURIComponent(filename)}`;
+  const progress = await app.request(path, { headers: { Cookie: cookie } });
+  assert.equal(progress.status, 200);
+  assert.match(await progress.text(), /^progress\n/);
+  const success = await app.request(path, { headers: { Cookie: cookie } });
+  assert.equal(success.status, 200, await success.clone().text());
+  assert.equal(await success.text(), 'success\n');
+}
+
+test('Обезличенная выгрузка УНФ публикует контрольный товар после progress и success, повтор import идемпотентен', async (t) => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  const xml = await fixture('import.xml');
+  // Разделяем байты в том числе внутри многобайтовых букв UTF-8.
+  for (let offset = 0; offset < xml.length; offset += 101) {
+    const response = await app.request(endpoint + 'file&filename=import.xml', {
+      method: 'POST', headers: { Cookie: cookie, Origin: '' }, body: new Uint8Array(xml.subarray(offset, offset + 101)),
+    });
+    assert.equal(await response.text(), 'success\n');
+  }
+  assert.deepEqual(catalog.read(), []);
+  const importRequest = () => app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+  const progress = await importRequest();
+  assert.equal(progress.status, 200);
+  assert.match(await progress.text(), /^progress\n/);
+  assert.deepEqual(catalog.read(), []);
+  const success = await importRequest();
+  assert.equal(success.status, 200);
+  assert.equal(await success.text(), 'success\n');
+  const published = catalog.read();
+  assert.equal(published.length, 3);
+  const control = published.find(item => item.productId === '00000000-0000-4000-8000-000000000002');
+  assert.ok(control);
+  assert.equal(control.name, 'Товар контрольный А');
+  assert.deepEqual(control.unit, { id: '625', name: 'Лист' });
+  assert.equal(control.variantId, null);
+  assert.equal(control.price, null);
+  assert.equal(control.availableStock, null);
+  assert.ok(control.updatedAt.product && Number.isFinite(Date.parse(control.updatedAt.product)));
+  assert.equal(await (await importRequest()).text(), 'success\n');
+  assert.deepEqual(catalog.read(), published);
+});
+
+test('Файл предложений из того же образца обрабатывается без публикации неподтверждённых цен и остатков', async (t) => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await upload(app, cookie, 'import.xml', await fixture('import.xml'));
+  await completeImport(app, cookie, 'import.xml');
+  const previous = catalog.read();
+  await upload(app, cookie, 'offers.xml', await fixture('offers.xml'));
+  await completeImport(app, cookie, 'offers.xml');
+  assert.deepEqual(catalog.read(), previous);
+});
+
+test('Повреждённый или несовместимый XML сохраняет последние успешные товары и их ненулевое время обновления', async (t) => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  const xml = (await fixture('import.xml')).toString('utf8');
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await upload(app, cookie, 'import.xml', xml);
+  await completeImport(app, cookie, 'import.xml');
+  const previous = catalog.read();
+  assert.ok(previous[0]?.updatedAt.product);
+  const cases = [
+    { name: 'оборванный XML', data: xml.slice(0, -100) },
+    { name: 'иная версия', data: xml.replace('ВерсияСхемы="2.08"', 'ВерсияСхемы="9.99"') },
+    { name: 'иной namespace', data: xml.replace('urn:1C.ru:commerceml_210', 'urn:other') },
+    { name: 'частичная выгрузка', data: xml.replace('СодержитТолькоИзменения="false"', 'СодержитТолькоИзменения="true"') },
+    { name: 'неизвестный сигнал удаления', data: xml.replace('<Товар>', '<Товар Статус="Удален">') },
+    { name: 'дублирующий идентификатор', data: xml.replaceAll('00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000002') },
+    { name: 'нет единицы', data: xml.replace('Код="625"', '') },
+    { name: 'DTD', data: xml.replace('?>', '?><!DOCTYPE КоммерческаяИнформация [<!ENTITY x "expanded">]>') },
+    { name: 'невалидный UTF-8', data: Buffer.concat([Buffer.from(xml), Buffer.from([0xff])]) },
+  ];
+  for (const scenario of cases) {
+    await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+    await upload(app, cookie, 'import.xml', scenario.data);
+    const rejected = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+    assert.equal(rejected.status, 422, scenario.name);
+    assert.match(await rejected.text(), /^failure\n/);
+    assert.deepEqual(catalog.read(), previous, scenario.name);
+  }
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await upload(app, cookie, 'import.xml', xml.replaceAll('00000000-0000-4000-8000-000000000001', 'foreign-catalog'));
+  const staged = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+  assert.match(await staged.text(), /^progress\n/);
+  const rejected = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+  assert.equal(rejected.status, 409);
+  assert.match(await rejected.text(), /^failure\n/);
+  assert.deepEqual(catalog.read(), previous);
+});
+
+test('Опубликованный контракт сохраняется после перезапуска; повторная выгрузка не создаёт дублей', async (t) => {
+  const databasePath = join(tmpdir(), `unf-exchange-${randomUUID()}.sqlite`);
+  const first = createCatalogStore(databasePath);
+  let published;
+  try {
+    const app = await startPortal(t, { catalogStore: first, exchange: { credentials: exchangeCredentials } });
+    const cookie = await beginExchange(app);
+    await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+    await upload(app, cookie, 'import.xml', await fixture('import.xml'));
+    await completeImport(app, cookie, 'import.xml');
+    published = first.read();
+    await app.stop();
+  } finally { first.close(); }
+  const reopened = createCatalogStore(databasePath);
+  try {
+    assert.deepEqual(reopened.read(), published);
+    const app = await startPortal(t, { catalogStore: reopened, exchange: { credentials: exchangeCredentials } });
+    const cookie = await beginExchange(app);
+    await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+    await upload(app, cookie, 'import.xml', await fixture('import.xml'));
+    await completeImport(app, cookie, 'import.xml');
+    assert.deepEqual(reopened.read().map(item => [item.productId, item.name, item.unit]), published.map(item => [item.productId, item.name, item.unit]));
+    await app.stop();
+  } finally {
+    reopened.close();
+    await rm(databasePath, { force: true });
+  }
+});
+
+test('Сеанс принимает 162 изображения фактического комплекта и два XML без публикации изображений', async (t) => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  // Проверяется вместимость сеанса по фактическому числу файлов. Это не тест декодирования JPEG.
+  for (let index = 0; index < 162; index++) await upload(app, cookie, `import_files/image-${index}.jpg`, new Uint8Array([0xff, 0xd8, 0xff, 0xd9]));
+  await upload(app, cookie, 'import.xml', await fixture('import.xml'));
+  await completeImport(app, cookie, 'import.xml');
+  await upload(app, cookie, 'offers.xml', await fixture('offers.xml'));
+  await completeImport(app, cookie, 'offers.xml');
+  assert.equal(catalog.read().length, 3);
+});
+
+test('Обмен требует отдельную авторизацию и возвращает параметры сеанса по протоколу 1С', async (t) => {
+  const app = await startPortal(t, { exchange: { credentials: exchangeCredentials } });
+  const denied = await app.request(endpoint + 'checkauth');
+  assert.equal(denied.status, 401);
+  assert.match(await denied.text(), /^failure\n/);
+
+  const authenticated = await app.request(endpoint + 'checkauth', { headers: { Authorization: authorization } });
+  assert.equal(authenticated.status, 200);
+  const [status, name, token] = (await authenticated.text()).trim().split('\n');
+  assert.equal(status, 'success');
+  assert.equal(name, 'unf_exchange');
+  assert.match(token!, /^[a-f0-9]{64}$/);
+  assert.equal(authenticated.headers.get('cache-control'), 'no-store');
+
+  const initialized = await app.request(endpoint + 'init', { headers: { Cookie: `${name}=${token}` } });
+  assert.equal(initialized.status, 200);
+  assert.equal(await initialized.text(), 'zip=no\nfile_limit=1048576\n');
+  const noSession = await app.request(endpoint + 'init');
+  assert.equal(noSession.status, 401);
+  assert.match(await noSession.text(), /^failure\n/);
+});
+
+test('Схема HTTP Basic не зависит от регистра', async (t) => {
+  const app = await startPortal(t, { exchange: { credentials: exchangeCredentials } });
+  for (const scheme of ['basic', 'BASIC']) {
+    const response = await app.request(endpoint + 'checkauth', {
+      headers: { Authorization: authorization.replace('Basic', scheme) },
+    });
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /^success\nunf_exchange\n[a-f0-9]{64}\n$/);
+  }
+});
+
+test('Части файла принимаются после init, а несовместимый XML не меняет опубликованный каталог', async (t) => {
+  const app = await startPortal(t, { exchange: { credentials: exchangeCredentials } });
+  const staff = await loginAs(app);
+  const company = await addCounterparty(app, staff, 'АО Контроль');
+  const user = await addUser(app, staff, 'control-user', company);
+  await app.request(`/api/access/users/${user}/grant`, json({}, staff));
+  const portalCookie = await loginAs(app, { login: 'control-user', password: portalPassword });
+  const catalog = () => app.request('/api/catalog', { headers: { Cookie: portalCookie } }).then(response => response.json());
+  const previous = await catalog();
+  const cookie = await beginExchange(app);
+  // Это произвольный неподтверждённый XML, а не образец выгрузки УНФ.
+  const file = (body: string) => app.request(endpoint + 'file&filename=import.xml', {
+    method: 'POST', headers: { Cookie: cookie, Origin: '', 'Content-Type': 'application/octet-stream' }, body,
+  });
+  const beforeInit = await file('<root>');
+  assert.equal(beforeInit.status, 409);
+  assert.match(await beforeInit.text(), /^failure\n/);
+  assert.equal((await app.request(endpoint + 'init', { headers: { Cookie: cookie } })).status, 200);
+  for (const part of ['<root>', 'Контрольный файл', '</root>']) {
+    const uploaded = await file(part);
+    assert.equal(uploaded.status, 200);
+    assert.equal(await uploaded.text(), 'success\n');
+    assert.deepEqual(await catalog(), previous);
+  }
+  const imported = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+  assert.equal(imported.status, 422);
+  assert.match(await imported.text(), /^failure\n/);
+  assert.deepEqual(await catalog(), previous);
+});
+
+test('Отклонённая часть файла возвращает failure и позволяет продолжить сеанс', async (t) => {
+  const app = await startPortal(t, { exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  const send = (body: string) => app.request(endpoint + 'file&filename=import.xml', {
+    method: 'POST', headers: { Cookie: cookie, Origin: '' }, body,
+  });
+  const tooLarge = await send('a'.repeat(1048577));
+  assert.equal(tooLarge.status, 413);
+  assert.match(await tooLarge.text(), /^failure\n/);
+  const missing = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+  assert.equal(missing.status, 404);
+  const empty = await send('');
+  assert.equal(empty.status, 400);
+  assert.match(await empty.text(), /^failure\n/);
+  const accepted = await send('<root/>');
+  assert.equal(accepted.status, 200);
+  assert.equal(await accepted.text(), 'success\n');
+});
+
+test('Пароль и сеанс портала не дают доступ к обмену; повторные неверные пароли ограничиваются', async (t) => {
+  const app = await startPortal(t, { exchange: { credentials: exchangeCredentials } });
+  const staff = await loginAs(app);
+  const denied = await app.request(endpoint + 'init', { headers: { Cookie: staff } });
+  assert.equal(denied.status, 401);
+  const wrong = `Basic ${Buffer.from('operator:test-only-strong-password').toString('base64')}`;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const response = await app.request(endpoint + 'checkauth', { headers: { Authorization: wrong } });
+    assert.equal(response.status, 401);
+  }
+  const limited = await app.request(endpoint + 'checkauth', { headers: { Authorization: wrong } });
+  assert.equal(limited.status, 429);
+  assert.match(await limited.text(), /^failure\n/);
+  assert.ok(Number(limited.headers.get('retry-after')) > 0);
+  assert.equal((await app.request('/api/access', { headers: { Cookie: staff } })).status, 200);
+});
+
+test('Файлы изолированы между сеансами, повторный init очищает загрузку, а cookie обмена не открывает каталог', async (t) => {
+  const app = await startPortal(t, { exchange: { credentials: exchangeCredentials } });
+  const first = await beginExchange(app);
+  const second = await beginExchange(app);
+  for (const cookie of [first, second]) await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  const uploaded = await app.request(endpoint + 'file&filename=import.xml', {
+    method: 'POST', headers: { Cookie: first }, body: '<root/>',
+  });
+  assert.equal(uploaded.status, 200);
+  const own = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: first } });
+  assert.equal(own.status, 422);
+  assert.match(await own.text(), /^failure\n/);
+  const foreign = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: second } });
+  assert.equal(foreign.status, 404);
+  assert.match(await foreign.text(), /^failure\n/);
+  await app.request(endpoint + 'init', { headers: { Cookie: first } });
+  const reset = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: first } });
+  assert.equal(reset.status, 404);
+  const catalog = await app.request('/api/catalog', { headers: { Cookie: first } });
+  assert.equal(catalog.status, 401);
+});
+
+test('Неизвестные операции и небезопасные имена дают ошибку протокола; ненастроенный обмен недоступен', async (t) => {
+  const disabled = await startPortal(t);
+  const unavailable = await disabled.request(endpoint + 'checkauth', { headers: { Authorization: authorization } });
+  assert.equal(unavailable.status, 503);
+  assert.equal(await unavailable.text(), 'failure\nОбмен не настроен\n');
+  const app = await startPortal(t, { exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  for (const filename of ['../import.xml', '/import.xml', 'C:\\import.xml', 'nested/../../import.xml', 'a\n.xml', '']) {
+    const response = await app.request(endpoint + `file&filename=${encodeURIComponent(filename)}`, {
+      method: 'POST', headers: { Cookie: cookie }, body: '<root/>',
+    });
+    assert.equal(response.status, 400, filename);
+    assert.match(await response.text(), /^failure\n/);
+  }
+  for (const path of ['/1c_exchange.php?type=sale&mode=query', endpoint + 'unknown']) {
+    const response = await app.request(path, { headers: { Cookie: cookie } });
+    assert.equal(response.status, 400);
+    assert.match(await response.text(), /^failure\n/);
+  }
+  const wrongMethod = await app.request(endpoint + 'file&filename=import.xml', { headers: { Cookie: cookie } });
+  assert.equal(wrongMethod.status, 405);
+  assert.match(await wrongMethod.text(), /^failure\n/);
+});

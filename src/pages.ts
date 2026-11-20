@@ -24,20 +24,27 @@ export function loginPage() {
     <button class="primary">Войти</button></form><p class="help">Нет доступа? Обратитесь к сотруднику компании, который ведёт вашего контрагента.</p></section></div>`);
 }
 
+const updatedDate = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Moscow' });
+function productUpdate(item: CatalogItem) {
+  const value = item.updatedAt.product;
+  return value ? `<time datetime="${escapeHtml(value)}">${escapeHtml(updatedDate.format(new Date(value)))} мск</time>` : 'Нет сведений об обновлении';
+}
+
 export function catalogPage(items: CatalogItem[], counterparty: Counterparty, user: UserIdentity) {
   return page('Каталог', `<div class="page-heading"><div><p class="eyebrow">${escapeHtml(counterparty.name)}</p><h1>Каталог товаров</h1>
-    <p class="lead">Публикуемый ассортимент компании</p></div><span class="badge">Демонстрационные данные</span></div>
+    <p class="lead">Публикуемый ассортимент компании</p></div><span class="badge">${items.some(item => item.updatedAt.product) ? 'Опубликованные товары' : 'Демонстрационные данные'}</span></div>
     <div class="section-heading"><h2>Все товары</h2><span>${items.length} поз.</span></div>
     <div class="product-grid">${items.map(item => `<article class="panel product"><div class="product-symbol" aria-hidden="true">К</div>
       <p class="eyebrow">${escapeHtml(item.unit.name)}</p><h2><a href="/catalog/${encodeURIComponent(item.productId)}">${escapeHtml(item.name)}</a></h2>
-      <p class="muted">Цена не передана</p><a class="card-link" href="/catalog/${encodeURIComponent(item.productId)}">Открыть карточку</a></article>`).join('') || '<p class="empty">Опубликованных товаров пока нет.</p>'}</div>`, user);
+      <p class="muted">Цена не передана</p><p class="muted small">Обновление товара: ${productUpdate(item)}</p><a class="card-link" href="/catalog/${encodeURIComponent(item.productId)}">Открыть карточку</a></article>`).join('') || '<p class="empty">Опубликованных товаров пока нет.</p>'}</div>`, user);
 }
 
 export function productPage(item: CatalogItem, counterparty: Counterparty, user: UserIdentity) {
   return page(item.name, `<a class="back-link" href="/catalog">Вернуться в каталог</a><div class="page-heading"><div>
-    <p class="eyebrow">${escapeHtml(counterparty.name)}</p><h1>${escapeHtml(item.name)}</h1></div><span class="badge">Демонстрационные данные</span></div>
+    <p class="eyebrow">${escapeHtml(counterparty.name)}</p><h1>${escapeHtml(item.name)}</h1></div><span class="badge">${item.updatedAt.product ? 'Опубликованный товар' : 'Демонстрационные данные'}</span></div>
     <section class="panel detail"><h2>Сведения о товаре</h2><dl><div><dt>Единица измерения</dt><dd>${escapeHtml(item.unit.name)}</dd></div>
-    <div><dt>Цена контрагента</dt><dd class="muted">Цена не передана</dd></div><div><dt>Доступный остаток</dt><dd class="muted">Нет сведений об остатке</dd></div></dl></section>`, user);
+    <div><dt>Цена контрагента</dt><dd class="muted">Цена не передана</dd></div><div><dt>Доступный остаток</dt><dd class="muted">Нет сведений об остатке</dd></div>
+    <div><dt>Последнее обновление товара</dt><dd>${productUpdate(item)}</dd></div></dl></section>`, user);
 }
 
 export function errorPage(message: string, user?: UserIdentity | null) {

@@ -6,6 +6,10 @@ import type { Credentials } from './access.ts';
 import { prepareCatalog } from './catalog.ts';
 import type { CatalogEntry } from './catalog.ts';
 import { RequestError } from './errors.ts';
+import { createExchange } from './exchange.ts';
+import type { ExchangeOptions } from './exchange.ts';
+import { createCatalogStore } from './catalog-store.ts';
+import type { CatalogStore } from './catalog-store.ts';
 import { accessPage, catalogPage, errorPage, loginPage, productPage } from './pages.ts';
 
 export interface PortalOptions {
@@ -13,6 +17,8 @@ export interface PortalOptions {
   admin?: Credentials;
   catalog?: readonly CatalogEntry[];
   publicOrigin?: string;
+  exchange?: ExchangeOptions;
+  catalogStore?: CatalogStore;
 }
 
 function sendJson(response: ServerResponse, status: number, value: unknown) {
@@ -53,7 +59,15 @@ export async function createPortal(options: PortalOptions = {}) {
   if (publicOrigin && !/^https?:\/\//.test(publicOrigin)) throw new Error('PUBLIC_ORIGIN должен быть HTTP(S)-адресом');
   const secureCookie = publicOrigin?.startsWith('https://') ? '; Secure' : '';
   const access = await createAccessStore(options.databasePath ?? ':memory:', options.admin);
-  const catalog = prepareCatalog(options.catalog ?? []);
+  const catalogStore = options.catalogStore ?? createCatalogStore(options.databasePath ?? ':memory:', prepareCatalog(options.catalog ?? []));
+  let exchange: ReturnType<typeof createExchange> | null;
+  try {
+    exchange = options.exchange ? createExchange(options.exchange, catalogStore) : null;
+  } catch (error) {
+    access.close();
+    if (!options.catalogStore) catalogStore.close();
+    throw error;
+  }
   const styles = await readFile(new URL('./styles.css', import.meta.url), 'utf8');
   const loginAttempts = new Map<string, { count: number; resetAt: number }>();
   const server = createServer((request, response) => {
@@ -67,9 +81,19 @@ export async function createPortal(options: PortalOptions = {}) {
       else sendHtml(response, status, errorPage(message));
     });
   });
-  server.once('close', () => access.close());
+  server.once('close', () => {
+    access.close();
+    if (!options.catalogStore) catalogStore.close();
+  });
   async function handle(request: IncomingMessage, response: ServerResponse) {
-    const path = new URL(request.url ?? '/', 'http://localhost').pathname;
+    const url = new URL(request.url ?? '/', 'http://localhost');
+    const path = url.pathname;
+    if (path === '/1c_exchange.php') {
+      if (exchange) return exchange(request, response, url);
+      response.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      response.end('failure\nОбмен не настроен\n');
+      return;
+    }
     if (request.method === 'POST') {
       const address = server.address();
       const expectedOrigin = publicOrigin ?? (address && typeof address !== 'string' ? `http://127.0.0.1:${address.port}` : null);
@@ -145,6 +169,7 @@ export async function createPortal(options: PortalOptions = {}) {
     }
     if ((resourcePath === '/catalog' || resourcePath.startsWith('/catalog/')) && request.method === 'GET') {
       const counterparty = access.catalogContext(user);
+      const catalog = catalogStore.read();
       const isApi = path.startsWith('/api/');
       if (resourcePath === '/catalog') {
         return isApi ? sendJson(response, 200, { counterparty, items: catalog }) : sendHtml(response, 200, catalogPage(catalog, counterparty, user));
