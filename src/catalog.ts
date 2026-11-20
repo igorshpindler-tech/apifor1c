@@ -13,6 +13,20 @@ export interface CatalogProperty {
 
 export interface CatalogImage { id: string; url: string }
 
+export interface CatalogCharacteristic { name: string; value: string }
+
+export interface PublishedVariant extends CatalogEntry {
+  variantId: string;
+  characteristics: CatalogCharacteristic[];
+  images: CatalogImage[];
+  updatedAt: string;
+}
+
+export type VariantChoice = Pick<PublishedVariant, 'variantId' | 'name' | 'unit'>;
+
+export const catalogItemUrl = (productId: string, variantId: string | null = null) =>
+  `/catalog/${encodeURIComponent(productId)}${variantId === null ? '' : `/variants/${encodeURIComponent(variantId)}`}`;
+
 export const catalogImageUrl = (id: string) => `/api/catalog-images/${encodeURIComponent(id)}`;
 
 export interface PriceType {
@@ -62,7 +76,7 @@ function uniqueCatalogIndex<T extends CatalogIdentity>(entries: readonly T[]) {
   return index;
 }
 
-export function stockCatalog(items: readonly CatalogItem[], stock: readonly PublishedStock[]): CatalogItem[] {
+export function stockCatalog<T extends CatalogItem>(items: readonly T[], stock: readonly PublishedStock[]): T[] {
   const quantities = uniqueCatalogIndex(stock);
   return items.map(item => {
     const match = quantities.get(identity({ ...item, unitId: item.unit.id }));
@@ -73,7 +87,7 @@ export function stockCatalog(items: readonly CatalogItem[], stock: readonly Publ
 }
 
 // Источник выбора согласован: ТипыЦен/ТипЦены с точным наименованием «Розничная».
-export function retailCatalog(items: readonly CatalogItem[], pricing: CatalogPricing): CatalogItem[] {
+export function retailCatalog<T extends CatalogItem>(items: readonly T[], pricing: CatalogPricing): T[] {
   const retailTypes = pricing.priceTypes.filter(type => type.name === 'Розничная');
   const typeId = retailTypes.length === 1 ? retailTypes[0]!.id : null;
   const prices = uniqueCatalogIndex(pricing.prices.filter(price => price.priceTypeId === typeId));
@@ -92,6 +106,21 @@ export interface CatalogItem extends CatalogEntry {
   price: CatalogPrice | null;
   availableStock: CatalogStock | null;
   updatedAt: { product: string | null; price: string | null; stock: string | null };
+}
+
+export interface CatalogVariantItem extends CatalogItem {
+  variantId: string;
+  characteristics: CatalogCharacteristic[];
+  variantUpdatedAt: string;
+}
+
+export function selectCatalogVariant(product: CatalogItem, variant: PublishedVariant): CatalogVariantItem {
+  return {
+    ...product, variantId: variant.variantId, name: variant.name, unit: variant.unit,
+    characteristics: variant.characteristics, variantUpdatedAt: variant.updatedAt,
+    images: variant.images.length ? variant.images : product.images,
+    price: null, availableStock: null, updatedAt: { ...product.updatedAt, price: null, stock: null },
+  };
 }
 
 export function prepareCatalog(entries: readonly CatalogEntry[]): CatalogItem[] {

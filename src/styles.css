@@ -522,6 +522,31 @@ td form {
   }
 }
 
+.variant-selector {
+  margin-bottom:24px
+}
+
+.variant-options {
+  flex-wrap:wrap;
+  align-items:stretch;
+  gap:10px;
+  margin-top:16px
+}
+
+.variant-options a {
+  padding:10px 14px;
+  border:1px solid var(--border);
+  border-radius:8px;
+  overflow-wrap:anywhere;
+  text-decoration:none
+}
+
+.variant-options a[aria-current="page"] {
+  border-color:var(--accent);
+  background:var(--accent);
+  color:#fff
+}
+
 @media(max-width:640px) {
   .topbar {
     padding:16px 20px;

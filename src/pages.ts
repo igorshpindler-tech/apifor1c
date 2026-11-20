@@ -1,6 +1,6 @@
 import type { AccessDirectory, Counterparty, UserIdentity } from './access.ts';
-import type { CatalogItem } from './catalog.ts';
-import { catalogImageUrl } from './catalog.ts';
+import type { CatalogItem, CatalogVariantItem, PublishedVariant, VariantChoice } from './catalog.ts';
+import { catalogImageUrl, catalogItemUrl } from './catalog.ts';
 
 export function escapeHtml(value: string) {
   return value.replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!);
@@ -47,12 +47,13 @@ function stockDetails(item: CatalogItem) {
     : '<p class="muted">Нет сведений об остатке</p>';
 }
 
-export function catalogPage(items: CatalogItem[], counterparty: Counterparty, user: UserIdentity) {
+export function catalogPage(items: CatalogItem[], counterparty: Counterparty, user: UserIdentity, variants: readonly PublishedVariant[] = []) {
   return page('Каталог', `<div class="page-heading"><div><p class="eyebrow">${escapeHtml(counterparty.name)}</p><h1>Каталог товаров</h1>
     <p class="lead">Публикуемый ассортимент компании</p></div><span class="badge">${items.some(item => item.updatedAt.product) ? 'Опубликованные товары' : 'Демонстрационные данные'}</span></div>
     <div class="section-heading"><h2>Все товары</h2><span>${items.length} поз.</span></div>
     <div class="product-grid">${items.map(item => `<article class="panel product"><div class="product-symbol" aria-hidden="true">К</div>
       <p class="eyebrow">${escapeHtml(item.unit.name)}</p><h2><a href="/catalog/${encodeURIComponent(item.productId)}">${escapeHtml(item.name)}</a></h2>
+      ${variants.some(variant => variant.productId === item.productId) ? `<p class="muted small">Вариантов: ${variants.filter(variant => variant.productId === item.productId).length}</p>` : ''}
       <p class="muted small">Розничная цена</p>${priceDetails(item)}
       <p class="muted small">Обновление цены: ${updateTime(item.updatedAt.price)}</p>
       <p class="muted small">Доступный остаток</p>${stockDetails(item)}
@@ -60,14 +61,21 @@ export function catalogPage(items: CatalogItem[], counterparty: Counterparty, us
       <p class="muted small">Обновление товара: ${updateTime(item.updatedAt.product)}</p><a class="card-link" href="/catalog/${encodeURIComponent(item.productId)}">Открыть карточку</a></article>`).join('') || '<p class="empty">Опубликованных товаров пока нет.</p>'}</div>`, user);
 }
 
-export function productPage(item: CatalogItem, counterparty: Counterparty, user: UserIdentity) {
+export function productPage(item: CatalogItem | CatalogVariantItem, counterparty: Counterparty, user: UserIdentity, variants: readonly VariantChoice[] = []) {
   return page(item.name, `<a class="back-link" href="/catalog">Вернуться в каталог</a><div class="page-heading"><div>
     <p class="eyebrow">${escapeHtml(counterparty.name)}</p><h1>${escapeHtml(item.name)}</h1></div><span class="badge">${item.updatedAt.product ? 'Опубликованный товар' : 'Демонстрационные данные'}</span></div>
+    ${variants.length ? `<section class="panel variant-selector"><h2>Варианты товара</h2><nav class="variant-options" aria-label="Варианты товара">
+      <a href="${catalogItemUrl(item.productId)}"${item.variantId === null ? ' aria-current="page"' : ''}>Общие сведения</a>
+      ${variants.map(variant => `<a href="${catalogItemUrl(item.productId, variant.variantId)}"${item.variantId === variant.variantId ? ' aria-current="page"' : ''}>${escapeHtml(variant.name)}</a>`).join('')}
+      </nav></section>` : ''}
     <div class="product-layout"><section class="panel gallery" aria-labelledby="photos-title"><h2 id="photos-title">Фотографии</h2>
     ${item.images.length ? `<div class="photo-grid">${item.images.map((image, index) => `<a href="${catalogImageUrl(image.id)}" aria-label="Открыть фото ${index + 1}"><figure>
       <img src="${catalogImageUrl(image.id)}" alt="${escapeHtml(item.name)} — фото ${index + 1}" loading="lazy">
       <figcaption>Фото ${index + 1} из ${item.images.length}</figcaption></figure></a>`).join('')}</div>` : '<p class="muted spaced">Фотографии не переданы</p>'}</section>
     <div class="stack"><section class="panel"><h2>Описание</h2>${item.description !== null ? `<p class="product-description spaced">${escapeHtml(item.description)}</p>` : '<p class="muted spaced">Описание не передано</p>'}</section>
+    ${'characteristics' in item ? `<section class="panel detail"><h2>Характеристики варианта</h2>
+      ${item.characteristics.length ? `<dl>${item.characteristics.map(entry => `<div><dt>${escapeHtml(entry.name)}</dt><dd>${escapeHtml(entry.value)}</dd></div>`).join('')}</dl>` : '<p class="muted spaced">Характеристики не переданы</p>'}
+      <p class="muted small">Последнее обновление варианта: ${updateTime(item.variantUpdatedAt)}</p></section>` : ''}
     <section class="panel detail"><h2>Сведения о товаре</h2><dl><div><dt>Единица измерения</dt><dd>${escapeHtml(item.unit.name)}</dd></div>
     <div><dt>Розничная цена</dt><dd>${priceDetails(item)}</dd></div><div><dt>Доступный остаток</dt><dd>${stockDetails(item)}</dd></div>
     <div><dt>Последнее обновление остатка</dt><dd>${updateTime(item.updatedAt.stock)}</dd></div>

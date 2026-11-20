@@ -3,8 +3,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { createAccessStore } from './access.ts';
 import type { Credentials } from './access.ts';
-import { prepareCatalog, retailCatalog, stockCatalog } from './catalog.ts';
-import type { CatalogEntry } from './catalog.ts';
+import { prepareCatalog, retailCatalog, selectCatalogVariant, stockCatalog } from './catalog.ts';
+import type { CatalogEntry, CatalogItem, CatalogVariantItem } from './catalog.ts';
 import { RequestError } from './errors.ts';
 import { createExchange } from './exchange.ts';
 import type { ExchangeOptions } from './exchange.ts';
@@ -180,15 +180,30 @@ export async function createPortal(options: PortalOptions = {}) {
     }
     if ((resourcePath === '/catalog' || resourcePath.startsWith('/catalog/')) && request.method === 'GET') {
       const counterparty = access.catalogContext(user);
-      const catalog = stockCatalog(retailCatalog(catalogStore.read(), catalogStore.readPricing()), catalogStore.readStock());
+      const pricing = catalogStore.readPricing();
+      const stock = catalogStore.readStock();
+      const catalog = stockCatalog(retailCatalog(catalogStore.read(), pricing), stock);
+      const publishedVariants = catalogStore.readVariants();
       const isApi = path.startsWith('/api/');
       if (resourcePath === '/catalog') {
-        return isApi ? sendJson(response, 200, { counterparty, items: catalog }) : sendHtml(response, 200, catalogPage(catalog, counterparty, user));
+        return isApi ? sendJson(response, 200, { counterparty, items: catalog }) : sendHtml(response, 200, catalogPage(catalog, counterparty, user, publishedVariants));
       }
-      const productId = decodeURIComponent(resourcePath.slice('/catalog/'.length));
-      const item = catalog.find(entry => entry.productId === productId);
-      if (!item) throw new RequestError(404, 'Товар не найден');
-      return isApi ? sendJson(response, 200, { counterparty, item }) : sendHtml(response, 200, productPage(item, counterparty, user));
+      const match = resourcePath.match(/^\/catalog\/([^/]+)(?:\/variants\/([^/]+))?$/);
+      if (!match) throw new RequestError(404, 'Товар не найден');
+      const productId = decodeURIComponent(match[1]!);
+      const product = catalog.find(entry => entry.productId === productId);
+      if (!product) throw new RequestError(404, 'Товар не найден');
+      const variants = publishedVariants.filter(variant => variant.productId === productId);
+      let item: CatalogItem | CatalogVariantItem = product;
+      if (match[2]) {
+        const variantId = decodeURIComponent(match[2]);
+        const matches = variants.filter(variant => variant.variantId === variantId);
+        if (matches.length !== 1) throw new RequestError(404, 'Вариант товара не найден');
+        item = stockCatalog(retailCatalog([selectCatalogVariant(product, matches[0]!)], pricing), stock)[0]!;
+      }
+      const choices = variants.map(({ variantId, name, unit }) => ({ variantId, name, unit }));
+      return isApi ? sendJson(response, 200, { counterparty, item, variants: choices })
+        : sendHtml(response, 200, productPage(item, counterparty, user, choices));
     }
     return sendJson(response, 404, { error: 'Страница не найдена' });
   }

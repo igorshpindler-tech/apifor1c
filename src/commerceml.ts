@@ -1,5 +1,5 @@
 import { SaxesParser } from 'saxes';
-import type { CatalogEntry, CatalogPrice, CatalogProperty, CatalogStock, PriceType } from './catalog.ts';
+import type { CatalogCharacteristic, CatalogEntry, CatalogPrice, CatalogProperty, CatalogStock, PriceType } from './catalog.ts';
 import { RequestError } from './errors.ts';
 
 const namespace = 'urn:1C.ru:commerceml_210';
@@ -22,6 +22,7 @@ export interface OffersImport {
   priceTypes: PriceType[];
   prices: (CatalogPrice & { productId: string; variantId: string | null })[];
   stock: (CatalogStock & { productId: string; variantId: string | null })[];
+  variants: (CatalogEntry & { variantId: string; characteristics?: CatalogCharacteristic[]; imagePaths?: string[] })[];
 }
 export type CommerceMlImport = CatalogImport | OffersImport;
 
@@ -185,6 +186,19 @@ function productProperties(node: Element, definitions: ReturnType<typeof propert
   });
 }
 
+function imagePaths(node: Element): string[] | undefined {
+  const images = node.children.filter(entry => entry.name === 'Картинка');
+  if (!images.length) return undefined;
+  const paths = images.map(image => {
+    const path = textValue(image, 240);
+    if (!/^import_files\/[\p{L}\p{N}_.\-/]+\.(?:jpe?g|png|gif)$/iu.test(path)
+      || path.split('/').some(part => !part || part === '.' || part === '..')) invalid('Недопустимый путь изображения');
+    return path;
+  });
+  if (new Set(paths).size !== paths.length) invalid('Повторное изображение');
+  return paths;
+}
+
 export function parseCommerceMl(data: Uint8Array): CommerceMlImport {
   const root = parseXml(data);
   onlyChildren(root, ['Классификатор', 'Каталог', 'ПакетПредложений']);
@@ -213,18 +227,11 @@ export function parseCommerceMl(data: Uint8Array): CommerceMlImport {
     const description = optionalChild(product, 'Описание');
     const properties = optionalChild(product, 'ЗначенияСвойств');
     const taxes = optionalChild(product, 'СтавкиНалогов');
-    const images = product.children.filter(node => node.name === 'Картинка');
-    const imagePaths = images.map(image => {
-      const path = textValue(image, 240);
-      if (!/^import_files\/[\p{L}\p{N}_.\-/]+\.(?:jpe?g|png|gif)$/iu.test(path)
-        || path.split('/').some(part => !part || part === '.' || part === '..')) invalid('Недопустимый путь изображения');
-      return path;
-    });
-    if (new Set(imagePaths).size !== imagePaths.length) invalid('Повторное изображение товара');
+    const images = imagePaths(product);
     return { productId, variantId: null, name: value(product, 'Наименование', 1000),
       ...(description ? { description: textValue(description, 100_000) || null } : {}),
       ...(properties ? { properties: productProperties(properties, definitions) } : {}),
-      ...(images.length ? { imagePaths } : {}),
+      ...(images ? { imagePaths: images } : {}),
       ...(taxes ? { vatRate: vatRate(taxes) } : {}),
       unit: { id: attribute(unit, 'Код', 64), name: attribute(unit, 'НаименованиеПолное') } };
   });
@@ -248,6 +255,7 @@ function parseOffers(root: Element): OffersImport {
   const productIds = new Set<string>();
   const publishedPrices: OffersImport['prices'] = [];
   const stock: OffersImport['stock'] = [];
+  const variants: OffersImport['variants'] = [];
   for (const offer of offers.children) {
     onlyChildren(offer, ['Ид', 'Наименование', 'БазоваяЕдиница', 'Артикул', 'ХарактеристикиТовара', 'ЗначенияСвойств', 'Цены', 'Количество', 'Картинка', 'Штрихкод']);
     const id = value(offer, 'Ид');
@@ -255,10 +263,22 @@ function parseOffers(root: Element): OffersImport {
     if (parts.length > 2 || parts.some(part => !part) || identities.has(id)) invalid('Неоднозначный идентификатор предложения');
     identities.add(id);
     productIds.add(parts[0]!);
-    value(offer, 'Наименование', 1000);
+    const name = value(offer, 'Наименование', 1000);
     const unit = child(offer, 'БазоваяЕдиница');
     const unitId = attribute(unit, 'Код', 64);
     const unitName = attribute(unit, 'НаименованиеПолное');
+    if (parts[1]) {
+      const characteristics = optionalChild(offer, 'ХарактеристикиТовара');
+      if (characteristics) onlyChildren(characteristics, ['ХарактеристикаТовара']);
+      const images = imagePaths(offer);
+      variants.push({ productId: parts[0]!, variantId: parts[1], name, unit: { id: unitId, name: unitName },
+        ...(images ? { imagePaths: images } : {}),
+        ...(characteristics ? { characteristics: characteristics.children.map(entry => {
+          onlyChildren(entry, ['Наименование', 'Значение']);
+          return { name: value(entry, 'Наименование', 1000), value: textValue(child(entry, 'Значение'), 4000) };
+        }) } : {}),
+      });
+    }
     if (optionalChild(offer, 'Количество')) {
       // Пользователь подтвердил: резервы и исключение магазинов уже учтены в УНФ.
       const quantity = decimal(offer, 'Количество');
@@ -286,5 +306,5 @@ function parseOffers(root: Element): OffersImport {
       }
     }
   }
-  return { kind: 'offers', catalogId, productIds: [...productIds], priceTypes, prices: publishedPrices, stock };
+  return { kind: 'offers', catalogId, productIds: [...productIds], priceTypes, prices: publishedPrices, stock, variants };
 }

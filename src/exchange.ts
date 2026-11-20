@@ -131,12 +131,11 @@ export function createExchange(options: ExchangeOptions, catalog: CatalogStore) 
         return reply(response, 200, 'progress\nXML проверен; следующий запрос завершит обработку');
       }
       const images = new Map<string, Uint8Array>();
-      if (file.parsed.kind === 'catalog') {
-        for (const product of file.parsed.products) {
-          for (const path of product.imagePaths ?? []) {
-            const image = session.files.get(path);
-            if (image && !images.has(path)) images.set(path, Buffer.concat(image.parts));
-          }
+      const entries = file.parsed.kind === 'catalog' ? file.parsed.products : file.parsed.variants;
+      for (const entry of entries) {
+        for (const path of entry.imagePaths ?? []) {
+          const image = session.files.get(path);
+          if (image && !images.has(path)) images.set(path, Buffer.concat(image.parts));
         }
       }
       catalog.publish(file.parsed, images);

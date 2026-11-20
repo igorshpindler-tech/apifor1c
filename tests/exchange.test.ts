@@ -27,8 +27,12 @@ async function upload(app: TestPortal, cookie: string, filename: string, data: U
   assert.equal(response.status, 200, await response.text());
 }
 
-async function uploadImages(app: TestPortal, cookie: string, filenames = ['image-001.jpg']) {
-  for (const filename of filenames) await upload(app, cookie, `import_files/${filename}`, await fixture(`import_files/${filename}`));
+async function uploadImages(app: TestPortal, cookie: string,
+  filenames = ['image-001.jpg', 'image-002.jpg', 'image-003.jpg', 'image-004.jpg', 'image-005.jpg', 'image-006.jpg', 'image-007.jpg']) {
+  for (const filename of filenames) {
+    const source = ['image-005.jpg', 'image-006.jpg', 'image-007.jpg'].includes(filename) ? 'image-004.jpg' : filename;
+    await upload(app, cookie, `import_files/${filename}`, await fixture(`import_files/${source}`));
+  }
 }
 
 async function completeImport(app: TestPortal, cookie: string, filename: string) {
@@ -143,6 +147,169 @@ test('Готовый доступный остаток УНФ публикует
   assert.ok(stock.every(entry => Number.isFinite(Date.parse(entry.updatedAt))));
   assert.equal(await (await app.request(path, { headers: { Cookie: cookie } })).text(), 'success\n');
   assert.deepEqual(catalog.readStock(), stock);
+});
+
+test('Полный пакет публикует отдельные варианты с именами, характеристиками и единицами только после success', async t => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await uploadImages(app, cookie);
+  await upload(app, cookie, 'import.xml', await fixture('import.xml'));
+  await completeImport(app, cookie, 'import.xml');
+  const products = catalog.read();
+  await upload(app, cookie, 'offers.xml', await fixture('offers.xml'));
+  const path = endpoint + 'import&filename=offers.xml';
+  assert.match(await (await app.request(path, { headers: { Cookie: cookie } })).text(), /^progress\n/);
+  assert.deepEqual(catalog.readVariants(), []);
+  assert.equal(await (await app.request(path, { headers: { Cookie: cookie } })).text(), 'success\n');
+  const variants = catalog.readVariants();
+  assert.deepEqual(variants.map(variant => [variant.productId, variant.variantId, variant.name, variant.unit]), [
+    ['00000000-0000-4000-8000-000000000004', '00000000-0000-4000-8000-000000000006', 'Товар с вариантами (вариант 1)', { id: '796', name: 'Штука' }],
+    ['00000000-0000-4000-8000-000000000004', '00000000-0000-4000-8000-000000000007', 'Товар с вариантами (вариант 2)', { id: '796', name: 'Штука' }],
+    ['00000000-0000-4000-8000-000000000004', '00000000-0000-4000-8000-000000000008', 'Товар с вариантами (вариант 3)', { id: '796', name: 'Штука' }],
+  ]);
+  assert.deepEqual(variants[0]!.characteristics, [
+    { name: 'Название для объединения (Канцелярские товары)', value: 'Контрольное значение' },
+    { name: 'Тип (Канцелярские товары)', value: 'Контрольное значение' },
+    { name: 'Бренд (Канцелярские товары)', value: 'Контрольное значение' },
+    { name: 'Высота упаковки, см (Канцелярские товары)', value: 'Контрольное значение' },
+    { name: 'Глубина упаковки, см (Канцелярские товары)', value: 'Контрольное значение' },
+    { name: 'Ширина упаковки, см (Канцелярские товары)', value: 'Контрольное значение' },
+    { name: 'Вес товара в упаковке, гр (Канцелярские товары)', value: 'Контрольное значение' },
+    { name: 'Количество в упаковке, шт (Канцелярские товары)', value: 'Контрольное значение' },
+  ]);
+  assert.ok(variants.every(variant => Number.isFinite(Date.parse(variant.updatedAt))));
+  assert.deepEqual(catalog.read(), products);
+  assert.equal(await (await app.request(path, { headers: { Cookie: cookie } })).text(), 'success\n');
+  assert.deepEqual(catalog.readVariants(), variants);
+});
+
+test('Фотографии варианта сохраняют порядок и доступны через опубликованный контракт независимо от фото товара', async t => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await uploadImages(app, cookie, ['image-001.jpg', 'image-002.jpg', 'image-003.jpg', 'image-004.jpg']);
+  // Дополнительные пути обезличенного offers.xml используют те же синтетические байты.
+  for (const filename of ['image-005.jpg', 'image-006.jpg', 'image-007.jpg']) {
+    await upload(app, cookie, `import_files/${filename}`, await fixture('import_files/image-004.jpg'));
+  }
+  await upload(app, cookie, 'import.xml', await fixture('import.xml'));
+  await completeImport(app, cookie, 'import.xml');
+  await upload(app, cookie, 'offers.xml', await fixture('offers.xml'));
+  await completeImport(app, cookie, 'offers.xml');
+  const variants = catalog.readVariants();
+  assert.equal(variants.length, 3);
+  const images = variants[0]!.images;
+  assert.equal(images.length, 2);
+  for (const [index, filename] of ['image-002.jpg', 'image-003.jpg'].entries()) {
+    const image = images[index]!;
+    assert.equal(image.url, `/api/catalog-images/${image.id}`);
+    assert.deepEqual(Buffer.from(catalog.readImage(image.id)!.data), await fixture(`import_files/${filename}`));
+  }
+  // Повторная публикация товара не очищает изображения его вариантов.
+  await upload(app, cookie, 'catalog-again.xml', await fixture('import.xml'));
+  await completeImport(app, cookie, 'catalog-again.xml');
+  assert.deepEqual(catalog.readVariants(), variants);
+  assert.ok(catalog.readImage(images[0]!.id));
+});
+
+test('Фактический вариант без блока характеристик различается по имени и сохраняет единицу Лист при цене за л.', async t => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  for (const filename of ['named-variant-import.xml', 'named-variant-offers.xml']) {
+    await upload(app, cookie, filename, await fixture(filename));
+    await completeImport(app, cookie, filename);
+  }
+  const [variant] = catalog.readVariants();
+  assert.ok(variant);
+  assert.deepEqual(variant, {
+    productId: '00000000-0000-4000-8000-000000000009', variantId: '00000000-0000-4000-8000-000000000010',
+    name: 'Товар листовой (размер А)', unit: { id: '625', name: 'Лист' }, characteristics: [], images: [], updatedAt: variant.updatedAt,
+  });
+  assert.equal(catalog.readPricing().prices[0]!.unitName, 'л.');
+  assert.equal(catalog.readPricing().prices[0]!.amount, '560');
+  assert.deepEqual(catalog.readStock()[0], { productId: variant.productId, variantId: variant.variantId,
+    quantity: '81', unitId: '625', unitName: 'Лист', updatedAt: variant.updatedAt });
+});
+
+test('Повторный полный обмен обновляет вариант по Ид, сохраняет пропущенные поля и не создаёт дублей', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-21T09:00:00Z') });
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  let cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await uploadImages(app, cookie);
+  await upload(app, cookie, 'import.xml', await fixture('import.xml'));
+  await completeImport(app, cookie, 'import.xml');
+  const xml = (await fixture('offers.xml')).toString('utf8');
+  await upload(app, cookie, 'offers.xml', xml);
+  await completeImport(app, cookie, 'offers.xml');
+  const before = catalog.readVariants();
+  const pricing = catalog.readPricing();
+  const stock = catalog.readStock();
+  t.mock.timers.tick(300_000);
+  cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  // Вариация полного образца: новые имена, без повторной передачи содержимого и условий.
+  const changed = xml.replace('Товар с вариантами (вариант 1)', 'Новое имя варианта')
+    .replace(/<ХарактеристикиТовара>[\s\S]*?<\/ХарактеристикиТовара>/g, '')
+    .replace(/<Картинка>[\s\S]*?<\/Картинка>/g, '')
+    .replace(/<Цены>[\s\S]*?<\/Цены>/g, '').replace(/<Количество>[\s\S]*?<\/Количество>/g, '');
+  await upload(app, cookie, 'offers.xml', changed);
+  await completeImport(app, cookie, 'offers.xml');
+  const after = catalog.readVariants();
+  assert.equal(after.length, 3);
+  assert.equal(after[0]!.name, 'Новое имя варианта');
+  assert.deepEqual(after.map(entry => entry.variantId), before.map(entry => entry.variantId));
+  assert.deepEqual(after[0]!.characteristics, before[0]!.characteristics);
+  assert.deepEqual(after[0]!.images, before[0]!.images);
+  assert.ok(catalog.readImage(after[0]!.images[0]!.id));
+  assert.equal(after[0]!.updatedAt, '2026-11-21T09:05:00.000Z');
+  assert.deepEqual(catalog.readPricing(), pricing);
+  assert.deepEqual(catalog.readStock(), stock);
+});
+
+test('Ошибки варианта, недостающее фото и неподтверждённая частичная выгрузка не меняют опубликованный пакет', async t => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await uploadImages(app, cookie);
+  await upload(app, cookie, 'import.xml', await fixture('import.xml'));
+  await completeImport(app, cookie, 'import.xml');
+  const xml = (await fixture('offers.xml')).toString('utf8');
+  await upload(app, cookie, 'offers.xml', xml);
+  await completeImport(app, cookie, 'offers.xml');
+  const snapshot = () => ({ products: catalog.read(), variants: catalog.readVariants(), prices: catalog.readPricing(), stock: catalog.readStock() });
+  const previous = snapshot();
+  const failures = [
+    xml.replace('СодержитТолькоИзменения="false"', 'СодержитТолькоИзменения="true"'),
+    xml.replace('<Значение>Контрольное значение</Значение>', '<Значение><Неверно /></Значение>'),
+    xml.replace('#00000000-0000-4000-8000-000000000008', '#00000000-0000-4000-8000-000000000006'),
+    xml.replace('image-007.jpg', '../outside.jpg'),
+    xml.replace('image-007.jpg', 'not-uploaded.jpg'),
+  ];
+  for (const [index, broken] of failures.entries()) {
+    const filename = `variant-error-${index}.xml`;
+    await upload(app, cookie, filename, broken.replace('вариант 1', 'ошибочное имя'));
+    const path = endpoint + `import&filename=${filename}`;
+    let response = await app.request(path, { headers: { Cookie: cookie } });
+    if ((await response.clone().text()).startsWith('progress\n')) response = await app.request(path, { headers: { Cookie: cookie } });
+    assert.equal(response.status, 422);
+    assert.match(await response.text(), /^failure\n/);
+    assert.deepEqual(snapshot(), previous);
+  }
+  assert.deepEqual(catalog.readImage(previous.variants[0]!.images[0]!.id)?.data,
+    new Uint8Array(await fixture('import_files/image-002.jpg')));
 });
 
 test('Изменённый доступный остаток и ноль обновляют только своё время; пропуск количества и повтор import сохраняют его', async t => {
@@ -629,6 +796,7 @@ test('Опубликованный контракт сохраняется по�
   let published;
   let pricing;
   let stock;
+  let variants;
   try {
     const app = await startPortal(t, { catalogStore: first, exchange: { credentials: exchangeCredentials } });
     const cookie = await beginExchange(app);
@@ -641,6 +809,7 @@ test('Опубликованный контракт сохраняется по�
     published = first.read();
     pricing = first.readPricing();
     stock = first.readStock();
+    variants = first.readVariants();
     await app.stop();
   } finally { first.close(); }
   const reopened = createCatalogStore(databasePath);
@@ -648,6 +817,9 @@ test('Опубликованный контракт сохраняется по�
     assert.deepEqual(reopened.read(), published);
     assert.deepEqual(reopened.readPricing(), pricing);
     assert.deepEqual(reopened.readStock(), stock);
+    assert.deepEqual(reopened.readVariants(), variants);
+    assert.deepEqual(reopened.readImage(variants[0]!.images[0]!.id)?.data,
+      new Uint8Array(await fixture('import_files/image-002.jpg')));
     const image = published[2]!.images[0]!;
     assert.deepEqual(reopened.readImage(image.id)?.data, new Uint8Array(await fixture('import_files/image-001.jpg')));
     const app = await startPortal(t, { catalogStore: reopened, exchange: { credentials: exchangeCredentials } });
@@ -659,6 +831,7 @@ test('Опубликованный контракт сохраняется по�
     // Обновление товаров не стирает цены/остатки и не обновляет их время.
     assert.deepEqual(reopened.readPricing(), pricing);
     assert.deepEqual(reopened.readStock(), stock);
+    assert.deepEqual(reopened.readVariants(), variants);
     assert.deepEqual(reopened.read().map(item => [item.productId, item.name, item.unit]), published.map(item => [item.productId, item.name, item.unit]));
     await app.stop();
   } finally {
