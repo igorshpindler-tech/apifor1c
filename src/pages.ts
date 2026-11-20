@@ -26,9 +26,19 @@ export function loginPage() {
 }
 
 const updatedDate = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Moscow' });
-function productUpdate(item: CatalogItem) {
-  const value = item.updatedAt.product;
+function updateTime(value: string | null) {
   return value ? `<time datetime="${escapeHtml(value)}">${escapeHtml(updatedDate.format(new Date(value)))} мск</time>` : 'Нет сведений об обновлении';
+}
+
+function priceDetails(item: CatalogItem) {
+  const price = item.price;
+  if (!price) return '<p class="muted">Цена не передана</p>';
+  const vat = price.vat === null ? 'Сведения об НДС не переданы'
+    : `${price.vat.included === null ? 'Учёт НДС не передан' : price.vat.included ? 'НДС включён' : 'НДС не включён'}; ${price.vat.rate === null ? 'ставка НДС не передана' : `Ставка НДС: ${escapeHtml(price.vat.rate)}`}`;
+  return `<p><strong>${escapeHtml(price.amount)} ${price.currency === null ? '(валюта не передана)' : escapeHtml(price.currency)}</strong>
+    / ${price.unitName === null ? 'единица цены не передана' : escapeHtml(price.unitName)}</p>
+    <p class="muted small">${price.coefficient === null ? 'Коэффициент единицы не передан' : `Коэффициент единицы: ${escapeHtml(price.coefficient)}`}</p>
+    <p class="muted small">${vat}</p>`;
 }
 
 export function catalogPage(items: CatalogItem[], counterparty: Counterparty, user: UserIdentity) {
@@ -37,7 +47,9 @@ export function catalogPage(items: CatalogItem[], counterparty: Counterparty, us
     <div class="section-heading"><h2>Все товары</h2><span>${items.length} поз.</span></div>
     <div class="product-grid">${items.map(item => `<article class="panel product"><div class="product-symbol" aria-hidden="true">К</div>
       <p class="eyebrow">${escapeHtml(item.unit.name)}</p><h2><a href="/catalog/${encodeURIComponent(item.productId)}">${escapeHtml(item.name)}</a></h2>
-      <p class="muted">Цена не передана</p><p class="muted small">Обновление товара: ${productUpdate(item)}</p><a class="card-link" href="/catalog/${encodeURIComponent(item.productId)}">Открыть карточку</a></article>`).join('') || '<p class="empty">Опубликованных товаров пока нет.</p>'}</div>`, user);
+      <p class="muted small">Розничная цена</p>${priceDetails(item)}
+      <p class="muted small">Обновление цены: ${updateTime(item.updatedAt.price)}</p>
+      <p class="muted small">Обновление товара: ${updateTime(item.updatedAt.product)}</p><a class="card-link" href="/catalog/${encodeURIComponent(item.productId)}">Открыть карточку</a></article>`).join('') || '<p class="empty">Опубликованных товаров пока нет.</p>'}</div>`, user);
 }
 
 export function productPage(item: CatalogItem, counterparty: Counterparty, user: UserIdentity) {
@@ -49,8 +61,9 @@ export function productPage(item: CatalogItem, counterparty: Counterparty, user:
       <figcaption>Фото ${index + 1} из ${item.images.length}</figcaption></figure></a>`).join('')}</div>` : '<p class="muted spaced">Фотографии не переданы</p>'}</section>
     <div class="stack"><section class="panel"><h2>Описание</h2>${item.description !== null ? `<p class="product-description spaced">${escapeHtml(item.description)}</p>` : '<p class="muted spaced">Описание не передано</p>'}</section>
     <section class="panel detail"><h2>Сведения о товаре</h2><dl><div><dt>Единица измерения</dt><dd>${escapeHtml(item.unit.name)}</dd></div>
-    <div><dt>Цена контрагента</dt><dd class="muted">Цена не передана</dd></div><div><dt>Доступный остаток</dt><dd class="muted">Нет сведений об остатке</dd></div>
-    <div><dt>Последнее обновление товара</dt><dd>${productUpdate(item)}</dd></div></dl></section>
+    <div><dt>Розничная цена</dt><dd>${priceDetails(item)}</dd></div><div><dt>Доступный остаток</dt><dd class="muted">Нет сведений об остатке</dd></div>
+    <div><dt>Последнее обновление цены</dt><dd>${updateTime(item.updatedAt.price)}</dd></div>
+    <div><dt>Последнее обновление товара</dt><dd>${updateTime(item.updatedAt.product)}</dd></div></dl></section>
     <section class="panel detail"><h2>Свойства</h2>${item.properties.length ? `<dl>${item.properties.map(property => `<div><dt>${escapeHtml(property.name)}</dt><dd>${property.values.map(escapeHtml).join('<br>')}</dd></div>`).join('')}</dl>` : '<p class="muted spaced">Свойства не переданы</p>'}</section></div></div>`, user);
 }
 

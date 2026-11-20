@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import type { CatalogImage, CatalogItem } from './catalog.ts';
+import type { CatalogImage, CatalogItem, CatalogPricing, PriceType, PublishedPrice } from './catalog.ts';
 import { catalogImageUrl, prepareCatalog } from './catalog.ts';
 import { catalogImage } from './catalog-images.ts';
 import type { ImageData } from './catalog-images.ts';
@@ -8,7 +8,7 @@ import { RequestError } from './errors.ts';
 
 // Общая публичная граница: обмен публикует, портал и проверки читают тот же контракт.
 export function createCatalogStore(databasePath = ':memory:', prepared: readonly CatalogItem[] = [],
-  preparedImages: ReadonlyMap<string, ImageData> = new Map()) {
+  preparedData: { images?: ReadonlyMap<string, ImageData>; pricing?: CatalogPricing } = {}) {
   const database = new DatabaseSync(databasePath);
   database.exec(`
     CREATE TABLE IF NOT EXISTS published_catalog (id INTEGER PRIMARY KEY CHECK(id = 1), source_id TEXT NOT NULL);
@@ -25,9 +25,25 @@ export function createCatalogStore(databasePath = ':memory:', prepared: readonly
       PRIMARY KEY(product_id, position)
     );
     CREATE INDEX IF NOT EXISTS product_image_id ON catalog_product_images(image_id);
+    CREATE TABLE IF NOT EXISTS catalog_product_taxes (product_id TEXT PRIMARY KEY, vat_rate TEXT);
+    CREATE TABLE IF NOT EXISTS catalog_price_types (type_id TEXT PRIMARY KEY, data_json TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS catalog_prices (
+      product_id TEXT NOT NULL, variant_id TEXT NOT NULL, unit_id TEXT NOT NULL, type_id TEXT NOT NULL,
+      data_json TEXT NOT NULL, PRIMARY KEY(product_id, variant_id, unit_id, type_id)
+    );
   `);
   const sourceId = () => database.prepare('SELECT source_id FROM published_catalog WHERE id = 1').get()?.source_id;
   return {
+    readPricing(): CatalogPricing {
+      if (sourceId() === undefined) return structuredClone(preparedData.pricing ?? { priceTypes: [], prices: [] });
+      return {
+        priceTypes: database.prepare('SELECT data_json FROM catalog_price_types ORDER BY type_id').all()
+          .map(row => JSON.parse(String(row.data_json)) as PriceType),
+        prices: database.prepare(`SELECT p.data_json FROM catalog_prices p
+          JOIN catalog_price_types t ON t.type_id = p.type_id ORDER BY product_id, variant_id, unit_id, p.type_id`).all()
+          .map(row => JSON.parse(String(row.data_json)) as PublishedPrice),
+      };
+    },
     read(): CatalogItem[] {
       if (sourceId() === undefined) return structuredClone([...prepared]);
       const images = new Map<string, CatalogImage[]>();
@@ -50,7 +66,7 @@ export function createCatalogStore(databasePath = ':memory:', prepared: readonly
     readImage(id: string): ImageData | null {
       if (sourceId() === undefined) {
         return prepared.some(item => item.images.some(image => image.id === id))
-          ? structuredClone(preparedImages.get(id) ?? null) : null;
+          ? structuredClone(preparedData.images?.get(id) ?? null) : null;
       }
       const row = database.prepare(`SELECT i.content_type, i.data FROM catalog_images i
         JOIN catalog_product_images p ON p.image_id = i.image_id
@@ -67,6 +83,29 @@ export function createCatalogStore(databasePath = ':memory:', prepared: readonly
         if (currentSource === undefined || batch.productIds.some(id => !product.get(id))) {
           throw new RequestError(409, 'Сначала загрузите каталог товаров этого пакета предложений');
         }
+        const updatedAt = new Date().toISOString();
+        database.exec('BEGIN IMMEDIATE');
+        try {
+          // Принимаются только полные пакеты: выбор розничного вида относится к их текущим определениям.
+          database.exec('DELETE FROM catalog_price_types');
+          const saveType = database.prepare(`INSERT INTO catalog_price_types VALUES (?, ?)
+            ON CONFLICT(type_id) DO UPDATE SET data_json=excluded.data_json`);
+          const savePrice = database.prepare(`INSERT INTO catalog_prices VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(product_id, variant_id, unit_id, type_id) DO UPDATE SET data_json=excluded.data_json`);
+          const tax = database.prepare('SELECT vat_rate FROM catalog_product_taxes WHERE product_id = ?');
+          for (const type of batch.priceTypes) saveType.run(type.id, JSON.stringify(type));
+          for (const price of batch.prices) {
+            const rate = tax.get(price.productId)?.vat_rate;
+            const vat = price.vat || rate != null
+              ? { included: price.vat?.included ?? null, rate: rate == null ? null : String(rate) } : null;
+            savePrice.run(price.productId, price.variantId ?? '', price.unitId, price.priceTypeId,
+              JSON.stringify({ ...price, vat, updatedAt } satisfies PublishedPrice));
+          }
+          database.exec('COMMIT');
+        } catch (error) {
+          database.exec('ROLLBACK');
+          throw error;
+        }
         return;
       }
       const updatedAt = new Date().toISOString();
@@ -78,6 +117,8 @@ export function createCatalogStore(databasePath = ':memory:', prepared: readonly
           unit_name=excluded.unit_name, updated_at=excluded.updated_at`);
         const saveDescription = database.prepare(`INSERT INTO catalog_content (product_id, description) VALUES (?, ?)
           ON CONFLICT(product_id) DO UPDATE SET description=excluded.description`);
+        const saveTax = database.prepare(`INSERT INTO catalog_product_taxes VALUES (?, ?)
+          ON CONFLICT(product_id) DO UPDATE SET vat_rate=excluded.vat_rate`);
         const saveProperties = database.prepare(`INSERT INTO catalog_content (product_id, properties_json) VALUES (?, ?)
           ON CONFLICT(product_id) DO UPDATE SET properties_json=excluded.properties_json`);
         const existingImage = database.prepare('SELECT image_id FROM catalog_product_images WHERE product_id = ? AND source_path = ?');
@@ -87,6 +128,7 @@ export function createCatalogStore(databasePath = ':memory:', prepared: readonly
         for (const product of batch.products) {
           upsert.run(product.productId, product.name, product.unit.id, product.unit.name, updatedAt);
           if (product.description !== undefined) saveDescription.run(product.productId, product.description);
+          if (product.vatRate !== undefined) saveTax.run(product.productId, product.vatRate);
           if (product.properties !== undefined) saveProperties.run(product.productId, JSON.stringify(product.properties));
           if (product.imagePaths !== undefined) {
             const images = product.imagePaths.map(path => {

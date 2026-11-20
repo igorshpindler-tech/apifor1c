@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { createAccessStore } from './access.ts';
 import type { Credentials } from './access.ts';
-import { prepareCatalog } from './catalog.ts';
+import { prepareCatalog, retailCatalog } from './catalog.ts';
 import type { CatalogEntry } from './catalog.ts';
 import { RequestError } from './errors.ts';
 import { createExchange } from './exchange.ts';
@@ -180,7 +180,7 @@ export async function createPortal(options: PortalOptions = {}) {
     }
     if ((resourcePath === '/catalog' || resourcePath.startsWith('/catalog/')) && request.method === 'GET') {
       const counterparty = access.catalogContext(user);
-      const catalog = catalogStore.read();
+      const catalog = retailCatalog(catalogStore.read(), catalogStore.readPricing());
       const isApi = path.startsWith('/api/');
       if (resourcePath === '/catalog') {
         return isApi ? sendJson(response, 200, { counterparty, items: catalog }) : sendHtml(response, 200, catalogPage(catalog, counterparty, user));

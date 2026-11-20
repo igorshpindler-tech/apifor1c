@@ -1,5 +1,5 @@
 import { SaxesParser } from 'saxes';
-import type { CatalogEntry, CatalogProperty } from './catalog.ts';
+import type { CatalogEntry, CatalogPrice, CatalogProperty, PriceType } from './catalog.ts';
 import { RequestError } from './errors.ts';
 
 const namespace = 'urn:1C.ru:commerceml_210';
@@ -13,12 +13,14 @@ interface Element {
 export interface CatalogImport {
   kind: 'catalog';
   catalogId: string;
-  products: (CatalogEntry & { description?: string | null; properties?: CatalogProperty[]; imagePaths?: string[] })[];
+  products: (CatalogEntry & { description?: string | null; properties?: CatalogProperty[]; imagePaths?: string[]; vatRate?: string | null })[];
 }
 export interface OffersImport {
   kind: 'offers';
   catalogId: string;
   productIds: string[];
+  priceTypes: PriceType[];
+  prices: (CatalogPrice & { productId: string; variantId: string | null })[];
 }
 export type CommerceMlImport = CatalogImport | OffersImport;
 
@@ -100,6 +102,39 @@ function attribute(node: Element, name: string, limit = 256): string {
   return text;
 }
 
+function optionalValue(node: Element, name: string): string | null {
+  const field = optionalChild(node, name);
+  return field ? textValue(field, 256) || null : null;
+}
+
+function decimal(node: Element, field: string): string {
+  const result = value(node, field);
+  if (!/^-?\d+(?:\.\d+)?$/.test(result)) invalid(`Неверное десятичное значение ${field}`);
+  return result;
+}
+
+function vatRate(taxes: Element): string | null {
+  onlyChildren(taxes, ['СтавкаНалога']);
+  const rates = taxes.children.filter(tax => value(tax, 'Наименование') === 'НДС');
+  if (rates.length > 1) invalid('Неоднозначная ставка НДС товара');
+  return rates.length ? optionalValue(rates[0]!, 'Ставка') : null;
+}
+
+function priceType(node: Element): PriceType {
+  onlyChildren(node, ['Ид', 'Наименование', 'Валюта', 'Налог']);
+  const tax = optionalChild(node, 'Налог');
+  let included: boolean | null = null;
+  if (tax) {
+    onlyChildren(tax, ['Наименование', 'УчтеноВСумме']);
+    if (value(tax, 'Наименование') !== 'НДС') invalid('Неподдерживаемый налог вида цены');
+    const flag = optionalValue(tax, 'УчтеноВСумме');
+    if (flag !== null && flag !== 'true' && flag !== 'false') invalid('Неверный признак учёта НДС');
+    included = flag === null ? null : flag === 'true';
+  }
+  return { id: value(node, 'Ид'), name: value(node, 'Наименование', 1000),
+    currency: optionalValue(node, 'Валюта'), vatIncluded: included };
+}
+
 const productFields = ['Ид', 'Артикул', 'Код', 'Наименование', 'БазоваяЕдиница', 'Группы', 'Категория', 'Описание',
   'Картинка', 'СтавкиНалогов', 'ЗначенияРеквизитов', 'ЗначенияСвойств', 'Вес', 'Страна', 'Штрихкод'];
 
@@ -176,6 +211,7 @@ export function parseCommerceMl(data: Uint8Array): CommerceMlImport {
     const unit = child(product, 'БазоваяЕдиница');
     const description = optionalChild(product, 'Описание');
     const properties = optionalChild(product, 'ЗначенияСвойств');
+    const taxes = optionalChild(product, 'СтавкиНалогов');
     const images = product.children.filter(node => node.name === 'Картинка');
     const imagePaths = images.map(image => {
       const path = textValue(image, 240);
@@ -188,6 +224,7 @@ export function parseCommerceMl(data: Uint8Array): CommerceMlImport {
       ...(description ? { description: textValue(description, 100_000) || null } : {}),
       ...(properties ? { properties: productProperties(properties, definitions) } : {}),
       ...(images.length ? { imagePaths } : {}),
+      ...(taxes ? { vatRate: vatRate(taxes) } : {}),
       unit: { id: attribute(unit, 'Код', 64), name: attribute(unit, 'НаименованиеПолное') } };
   });
   return { kind: 'catalog', catalogId, products };
@@ -201,20 +238,14 @@ function parseOffers(root: Element): OffersImport {
   if (value(child(root, 'Классификатор'), 'Ид') !== value(packet, 'ИдКлассификатора')) invalid('Не совпадает классификатор предложений');
   const types = child(packet, 'ТипыЦен');
   onlyChildren(types, ['ТипЦены']);
-  const typeIds = new Set<string>();
-  for (const type of types.children) {
-    const id = value(type, 'Ид');
-    if (typeIds.has(id)) invalid('Повторный идентификатор вида цены');
-    typeIds.add(id);
-    value(type, 'Валюта');
-  }
+  const priceTypes = types.children.map(priceType);
+  const typeById = new Map(priceTypes.map(type => [type.id, type]));
+  if (typeById.size !== priceTypes.length) invalid('Повторный идентификатор вида цены');
   const offers = child(packet, 'Предложения');
   onlyChildren(offers, ['Предложение']);
   const identities = new Set<string>();
   const productIds = new Set<string>();
-  const decimal = (node: Element, field: string) => {
-    if (!/^-?\d+(?:\.\d+)?$/.test(value(node, field))) invalid(`Неверное десятичное значение ${field}`);
-  };
+  const publishedPrices: OffersImport['prices'] = [];
   for (const offer of offers.children) {
     onlyChildren(offer, ['Ид', 'Наименование', 'БазоваяЕдиница', 'Артикул', 'ХарактеристикиТовара', 'ЗначенияСвойств', 'Цены', 'Количество', 'Картинка', 'Штрихкод']);
     const id = value(offer, 'Ид');
@@ -224,21 +255,30 @@ function parseOffers(root: Element): OffersImport {
     productIds.add(parts[0]!);
     value(offer, 'Наименование', 1000);
     const unit = child(offer, 'БазоваяЕдиница');
-    attribute(unit, 'Код', 64);
+    const unitId = attribute(unit, 'Код', 64);
     attribute(unit, 'НаименованиеПолное');
     if (offer.children.some(node => node.name === 'Количество')) decimal(offer, 'Количество');
     if (offer.children.some(node => node.name === 'Цены')) {
       const prices = child(offer, 'Цены');
       onlyChildren(prices, ['Цена']);
+      const seenTypes = new Set<string>();
       for (const price of prices.children) {
-        if (!typeIds.has(value(price, 'ИдТипаЦены'))) invalid('Неизвестный вид цены предложения');
-        decimal(price, 'ЦенаЗаЕдиницу');
-        decimal(price, 'Коэффициент');
-        value(price, 'Единица');
-        value(price, 'Валюта');
+        onlyChildren(price, ['Представление', 'ИдТипаЦены', 'ЦенаЗаЕдиницу', 'Коэффициент', 'Единица', 'Валюта']);
+        const typeId = value(price, 'ИдТипаЦены');
+        const type = typeById.get(typeId);
+        if (!type || seenTypes.has(typeId)) invalid('Неизвестный или повторный вид цены предложения');
+        seenTypes.add(typeId);
+        const amount = decimal(price, 'ЦенаЗаЕдиницу');
+        if (amount.startsWith('-')) invalid('Отрицательная цена не поддерживается');
+        const coefficient = optionalValue(price, 'Коэффициент');
+        if (coefficient !== null && (!/^\d+(?:\.\d+)?$/.test(coefficient) || !/[1-9]/.test(coefficient))) {
+          invalid('Коэффициент единицы должен быть положительным десятичным числом');
+        }
+        publishedPrices.push({ productId: parts[0]!, variantId: parts[1] ?? null, priceTypeId: typeId,
+          amount, currency: optionalValue(price, 'Валюта'), unitId, unitName: optionalValue(price, 'Единица'), coefficient,
+          vat: type.vatIncluded === null ? null : { included: type.vatIncluded, rate: null } });
       }
     }
   }
-  // Цена, остаток и выбор варианта относятся к задачам № 6–8. Здесь проверяется файл сеанса.
-  return { kind: 'offers', catalogId, productIds: [...productIds] };
+  return { kind: 'offers', catalogId, productIds: [...productIds], priceTypes, prices: publishedPrices };
 }

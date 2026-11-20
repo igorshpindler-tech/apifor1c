@@ -15,7 +15,7 @@ test('Подготовленная карточка показывает опи�
     properties: [{ id: 'material', name: 'Материал <основа>', values: ['Сталь & цинк'] }],
   };
   const imageData = { contentType: 'image/jpeg' as const, data: bytes };
-  const catalog = createCatalogStore(':memory:', items, new Map([[imageId, imageData], ['b'.repeat(64), imageData]]));
+  const catalog = createCatalogStore(':memory:', items, { images: new Map([[imageId, imageData], ['b'.repeat(64), imageData]]) });
   t.after(() => catalog.close());
   const app = await startPortal(t, { catalogStore: catalog });
   assert.equal((await app.request(imageUrl)).status, 401);
