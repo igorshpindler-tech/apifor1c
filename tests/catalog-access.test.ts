@@ -35,7 +35,7 @@ test('После допуска пользователь видит ассорт
   assert.equal(card.status, 200);
   assert.deepEqual((await card.json()).item, {
     productId: 'fastener-01', variantId: null, name: 'Крепёж оцинкованный',
-    unit: { id: 'piece', name: 'шт.' }, price: null, availableStock: null,
+    unit: { id: 'piece', name: 'шт.' }, description: null, properties: [], images: [], price: null, availableStock: null,
     updatedAt: { product: null, price: null, stock: null },
   });
 });
@@ -66,7 +66,7 @@ test('Два контрагента видят один ассортимент, 
 test('Подготовленный ассортимент после снятия товара одинаков для контрагентов, снятая карточка недоступна в API и HTML', async (t) => {
   const remaining = {
     productId: '00000000-0000-4000-8000-000000000003', variantId: null, name: 'Товар контрольный Б',
-    unit: { id: '166', name: 'Килограмм' }, price: null, availableStock: null,
+    unit: { id: '166', name: 'Килограмм' }, description: null, properties: [], images: [], price: null, availableStock: null,
     updatedAt: { product: '2026-11-20T18:00:00.000Z', price: null, stock: null },
   };
   const removedId = '00000000-0000-4000-8000-000000000002';

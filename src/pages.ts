@@ -1,5 +1,6 @@
 import type { AccessDirectory, Counterparty, UserIdentity } from './access.ts';
 import type { CatalogItem } from './catalog.ts';
+import { catalogImageUrl } from './catalog.ts';
 
 export function escapeHtml(value: string) {
   return value.replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!);
@@ -42,9 +43,15 @@ export function catalogPage(items: CatalogItem[], counterparty: Counterparty, us
 export function productPage(item: CatalogItem, counterparty: Counterparty, user: UserIdentity) {
   return page(item.name, `<a class="back-link" href="/catalog">Вернуться в каталог</a><div class="page-heading"><div>
     <p class="eyebrow">${escapeHtml(counterparty.name)}</p><h1>${escapeHtml(item.name)}</h1></div><span class="badge">${item.updatedAt.product ? 'Опубликованный товар' : 'Демонстрационные данные'}</span></div>
+    <div class="product-layout"><section class="panel gallery" aria-labelledby="photos-title"><h2 id="photos-title">Фотографии</h2>
+    ${item.images.length ? `<div class="photo-grid">${item.images.map((image, index) => `<a href="${catalogImageUrl(image.id)}" aria-label="Открыть фото ${index + 1}"><figure>
+      <img src="${catalogImageUrl(image.id)}" alt="${escapeHtml(item.name)} — фото ${index + 1}" loading="lazy">
+      <figcaption>Фото ${index + 1} из ${item.images.length}</figcaption></figure></a>`).join('')}</div>` : '<p class="muted spaced">Фотографии не переданы</p>'}</section>
+    <div class="stack"><section class="panel"><h2>Описание</h2>${item.description !== null ? `<p class="product-description spaced">${escapeHtml(item.description)}</p>` : '<p class="muted spaced">Описание не передано</p>'}</section>
     <section class="panel detail"><h2>Сведения о товаре</h2><dl><div><dt>Единица измерения</dt><dd>${escapeHtml(item.unit.name)}</dd></div>
     <div><dt>Цена контрагента</dt><dd class="muted">Цена не передана</dd></div><div><dt>Доступный остаток</dt><dd class="muted">Нет сведений об остатке</dd></div>
-    <div><dt>Последнее обновление товара</dt><dd>${productUpdate(item)}</dd></div></dl></section>`, user);
+    <div><dt>Последнее обновление товара</dt><dd>${productUpdate(item)}</dd></div></dl></section>
+    <section class="panel detail"><h2>Свойства</h2>${item.properties.length ? `<dl>${item.properties.map(property => `<div><dt>${escapeHtml(property.name)}</dt><dd>${property.values.map(escapeHtml).join('<br>')}</dd></div>`).join('')}</dl>` : '<p class="muted spaced">Свойства не переданы</p>'}</section></div></div>`, user);
 }
 
 export function errorPage(message: string, user?: UserIdentity | null) {

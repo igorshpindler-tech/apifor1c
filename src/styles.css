@@ -331,6 +331,56 @@ select {
   max-width:800px
 }
 
+.product-layout {
+  display:grid;
+  grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);
+  gap:24px;
+  align-items:start;
+  overflow-wrap:anywhere
+}
+
+.product-layout > * {
+  min-width:0
+}
+
+.photo-grid {
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:16px;
+  margin-top:24px
+}
+
+.photo-grid a:first-child {
+  grid-column:1/-1
+}
+
+.photo-grid figure {
+  margin:0
+}
+
+.photo-grid img {
+  display:block;
+  width:100%;
+  height:180px;
+  object-fit:contain;
+  background:#f3f6f9;
+  border-radius:10px
+}
+
+.photo-grid a:first-child img {
+  height:340px
+}
+
+.photo-grid figcaption {
+  margin-top:8px;
+  color:var(--muted);
+  font-size:.875rem
+}
+
+.product-description {
+  white-space:pre-wrap
+}
+
 .detail dl {
   margin:24px 0 0
 }
@@ -452,6 +502,9 @@ td form {
 }
 
 @media(max-width:900px) {
+  .product-layout {
+    grid-template-columns:1fr
+  }
   .login-layout {
     gap:36px
   }

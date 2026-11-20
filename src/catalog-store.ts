@@ -1,11 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
-import type { CatalogItem } from './catalog.ts';
-import { prepareCatalog } from './catalog.ts';
+import type { CatalogImage, CatalogItem } from './catalog.ts';
+import { catalogImageUrl, prepareCatalog } from './catalog.ts';
+import { catalogImage } from './catalog-images.ts';
+import type { ImageData } from './catalog-images.ts';
 import type { CommerceMlImport } from './commerceml.ts';
 import { RequestError } from './errors.ts';
 
 // Общая публичная граница: обмен публикует, портал и проверки читают тот же контракт.
-export function createCatalogStore(databasePath = ':memory:', prepared: readonly CatalogItem[] = []) {
+export function createCatalogStore(databasePath = ':memory:', prepared: readonly CatalogItem[] = [],
+  preparedImages: ReadonlyMap<string, ImageData> = new Map()) {
   const database = new DatabaseSync(databasePath);
   database.exec(`
     CREATE TABLE IF NOT EXISTS published_catalog (id INTEGER PRIMARY KEY CHECK(id = 1), source_id TEXT NOT NULL);
@@ -13,18 +16,48 @@ export function createCatalogStore(databasePath = ':memory:', prepared: readonly
       product_id TEXT PRIMARY KEY, name TEXT NOT NULL, unit_id TEXT NOT NULL,
       unit_name TEXT NOT NULL, updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS catalog_content (
+      product_id TEXT PRIMARY KEY, description TEXT, properties_json TEXT NOT NULL DEFAULT '[]'
+    );
+    CREATE TABLE IF NOT EXISTS catalog_images (image_id TEXT PRIMARY KEY, content_type TEXT NOT NULL, data BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS catalog_product_images (
+      product_id TEXT NOT NULL, position INTEGER NOT NULL, source_path TEXT NOT NULL, image_id TEXT NOT NULL,
+      PRIMARY KEY(product_id, position)
+    );
+    CREATE INDEX IF NOT EXISTS product_image_id ON catalog_product_images(image_id);
   `);
   const sourceId = () => database.prepare('SELECT source_id FROM published_catalog WHERE id = 1').get()?.source_id;
   return {
     read(): CatalogItem[] {
       if (sourceId() === undefined) return structuredClone([...prepared]);
-      return database.prepare('SELECT * FROM catalog_products ORDER BY product_id').all().map(row => ({
+      const images = new Map<string, CatalogImage[]>();
+      for (const row of database.prepare('SELECT * FROM catalog_product_images ORDER BY product_id, position').all()) {
+        const productId = String(row.product_id);
+        const list = images.get(productId) ?? [];
+        list.push({ id: String(row.image_id), url: catalogImageUrl(String(row.image_id)) });
+        images.set(productId, list);
+      }
+      return database.prepare(`SELECT p.*, c.description, c.properties_json FROM catalog_products p
+        LEFT JOIN catalog_content c ON c.product_id = p.product_id ORDER BY p.product_id`).all().map(row => ({
         ...prepareCatalog([{ productId: String(row.product_id), variantId: null, name: String(row.name),
           unit: { id: String(row.unit_id), name: String(row.unit_name) } }])[0]!,
+        description: row.description === null ? null : String(row.description),
+        properties: JSON.parse(String(row.properties_json ?? '[]')),
+        images: images.get(String(row.product_id)) ?? [],
         updatedAt: { product: String(row.updated_at), price: null, stock: null },
       }));
     },
-    publish(batch: CommerceMlImport) {
+    readImage(id: string): ImageData | null {
+      if (sourceId() === undefined) {
+        return prepared.some(item => item.images.some(image => image.id === id))
+          ? structuredClone(preparedImages.get(id) ?? null) : null;
+      }
+      const row = database.prepare(`SELECT i.content_type, i.data FROM catalog_images i
+        JOIN catalog_product_images p ON p.image_id = i.image_id
+        JOIN catalog_products c ON c.product_id = p.product_id WHERE i.image_id = ? LIMIT 1`).get(id);
+      return row ? { contentType: String(row.content_type) as ImageData['contentType'], data: row.data as Uint8Array } : null;
+    },
+    publish(batch: CommerceMlImport, files: ReadonlyMap<string, Uint8Array> = new Map()) {
       const currentSource = sourceId();
       if (currentSource !== undefined && currentSource !== batch.catalogId) {
         throw new RequestError(409, 'Приём другого каталога в этот портал не настроен');
@@ -43,7 +76,35 @@ export function createCatalogStore(databasePath = ':memory:', prepared: readonly
         const upsert = database.prepare(`INSERT INTO catalog_products VALUES (?, ?, ?, ?, ?)
           ON CONFLICT(product_id) DO UPDATE SET name=excluded.name, unit_id=excluded.unit_id,
           unit_name=excluded.unit_name, updated_at=excluded.updated_at`);
-        for (const product of batch.products) upsert.run(product.productId, product.name, product.unit.id, product.unit.name, updatedAt);
+        const saveDescription = database.prepare(`INSERT INTO catalog_content (product_id, description) VALUES (?, ?)
+          ON CONFLICT(product_id) DO UPDATE SET description=excluded.description`);
+        const saveProperties = database.prepare(`INSERT INTO catalog_content (product_id, properties_json) VALUES (?, ?)
+          ON CONFLICT(product_id) DO UPDATE SET properties_json=excluded.properties_json`);
+        const existingImage = database.prepare('SELECT image_id FROM catalog_product_images WHERE product_id = ? AND source_path = ?');
+        const saveImage = database.prepare('INSERT INTO catalog_images VALUES (?, ?, ?) ON CONFLICT(image_id) DO NOTHING');
+        const clearImages = database.prepare('DELETE FROM catalog_product_images WHERE product_id = ?');
+        const linkImage = database.prepare('INSERT INTO catalog_product_images VALUES (?, ?, ?, ?)');
+        for (const product of batch.products) {
+          upsert.run(product.productId, product.name, product.unit.id, product.unit.name, updatedAt);
+          if (product.description !== undefined) saveDescription.run(product.productId, product.description);
+          if (product.properties !== undefined) saveProperties.run(product.productId, JSON.stringify(product.properties));
+          if (product.imagePaths !== undefined) {
+            const images = product.imagePaths.map(path => {
+              const data = files.get(path);
+              if (data) {
+                const image = catalogImage(data);
+                saveImage.run(image.id, image.contentType, image.data);
+                return { path, id: image.id };
+              }
+              const previous = existingImage.get(product.productId, path);
+              if (!previous) throw new RequestError(422, 'Не получен файл изображения товара');
+              return { path, id: String(previous.image_id) };
+            });
+            clearImages.run(product.productId);
+            images.forEach((image, position) => linkImage.run(product.productId, position, image.path, image.id));
+          }
+        }
+        database.exec('DELETE FROM catalog_images WHERE image_id NOT IN (SELECT image_id FROM catalog_product_images)');
         database.exec('COMMIT');
       } catch (error) {
         database.exec('ROLLBACK');

@@ -6,7 +6,7 @@ import { addCounterparty, addUser, form, json, loginAs, portalPassword, sessionC
 test('Подготовленный контракт опубликованного товара показывает единицу и время в API и закрытой карточке без обмена', async (t) => {
   const product = {
     productId: '00000000-0000-4000-8000-000000000002', variantId: null, name: 'Товар контрольный А',
-    unit: { id: '625', name: 'Лист' }, price: null, availableStock: null,
+    unit: { id: '625', name: 'Лист' }, description: null, properties: [], images: [], price: null, availableStock: null,
     updatedAt: { product: '2026-11-20T18:00:00.000Z', price: null, stock: null },
   };
   const catalog = createCatalogStore(':memory:', [product]);

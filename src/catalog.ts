@@ -5,7 +5,20 @@ export interface CatalogEntry {
   unit: { id: string; name: string };
 }
 
+export interface CatalogProperty {
+  id: string;
+  name: string;
+  values: string[];
+}
+
+export interface CatalogImage { id: string; url: string }
+
+export const catalogImageUrl = (id: string) => `/api/catalog-images/${encodeURIComponent(id)}`;
+
 export interface CatalogItem extends CatalogEntry {
+  description: string | null;
+  properties: CatalogProperty[];
+  images: CatalogImage[];
   price: {
     amount: string;
     currency: string;
@@ -20,6 +33,9 @@ export interface CatalogItem extends CatalogEntry {
 export function prepareCatalog(entries: readonly CatalogEntry[]): CatalogItem[] {
   return entries.map(entry => ({
     ...entry,
+    description: null,
+    properties: [],
+    images: [],
     price: null,
     availableStock: null,
     updatedAt: { product: null, price: null, stock: null },

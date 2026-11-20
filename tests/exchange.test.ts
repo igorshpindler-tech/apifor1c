@@ -27,6 +27,10 @@ async function upload(app: TestPortal, cookie: string, filename: string, data: U
   assert.equal(response.status, 200, await response.text());
 }
 
+async function uploadImages(app: TestPortal, cookie: string, filenames = ['image-001.jpg']) {
+  for (const filename of filenames) await upload(app, cookie, `import_files/${filename}`, await fixture(`import_files/${filename}`));
+}
+
 async function completeImport(app: TestPortal, cookie: string, filename: string) {
   const path = endpoint + `import&filename=${encodeURIComponent(filename)}`;
   const progress = await app.request(path, { headers: { Cookie: cookie } });
@@ -52,6 +56,7 @@ test('Обезличенная выгрузка УНФ публикует кон
     assert.equal(await response.text(), 'success\n');
   }
   assert.deepEqual(catalog.read(), []);
+  await uploadImages(app, cookie);
   const importRequest = () => app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
   const progress = await importRequest();
   assert.equal(progress.status, 200);
@@ -80,12 +85,179 @@ test('Файл предложений из того же образца обра
   const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
   const cookie = await beginExchange(app);
   await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await uploadImages(app, cookie);
   await upload(app, cookie, 'import.xml', await fixture('import.xml'));
   await completeImport(app, cookie, 'import.xml');
   const previous = catalog.read();
   await upload(app, cookie, 'offers.xml', await fixture('offers.xml'));
   await completeImport(app, cookie, 'offers.xml');
   assert.deepEqual(catalog.read(), previous);
+});
+
+test('Описание из УНФ связано с товаром, а пустое описание не заменяется выдуманным текстом', async (t) => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await uploadImages(app, cookie);
+  await upload(app, cookie, 'import.xml', await fixture('import.xml'));
+  await completeImport(app, cookie, 'import.xml');
+  assert.deepEqual(catalog.read().map(item => ({ id: item.productId, description: item.description })), [
+    { id: '00000000-0000-4000-8000-000000000002', description: null },
+    { id: '00000000-0000-4000-8000-000000000003', description: null },
+    { id: '00000000-0000-4000-8000-000000000004', description: 'Описание контрольного товара' },
+  ]);
+});
+
+test('Свойства связаны с товаром по Ид и показывают названия значений из классификатора', async (t) => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await upload(app, cookie, 'import.xml', await fixture('content.xml'));
+  await uploadImages(app, cookie, ['image-001.jpg', 'image-002.jpg', 'image-003.jpg', 'image-004.jpg']);
+  await completeImport(app, cookie, 'import.xml');
+  assert.deepEqual(catalog.read().map(item => ({ id: item.productId, properties: item.properties })), [
+    { id: '00000000-0000-4000-8000-000000000005', properties: [
+      { id: '00000000-0000-4000-8000-000000000010', name: 'Производитель', values: ['Марка А'] },
+      { id: '00000000-0000-4000-8000-000000000011', name: 'Установка', values: ['Способ А'] },
+    ] },
+    { id: '00000000-0000-4000-8000-000000000006', properties: [
+      { id: '00000000-0000-4000-8000-000000000010', name: 'Производитель', values: ['Марка Б'] },
+      { id: '00000000-0000-4000-8000-000000000011', name: 'Установка', values: ['Способ А'] },
+    ] },
+    { id: '00000000-0000-4000-8000-000000000007', properties: [
+      { id: '00000000-0000-4000-8000-000000000012', name: 'Предмет', values: ['Предмет А'] },
+    ] },
+  ]);
+});
+
+test('Несколько фотографий публикуются вместе с товаром после success и доступны через общий контракт', async (t) => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await upload(app, cookie, 'import.xml', await fixture('content.xml'));
+  for (const filename of ['image-001.jpg', 'image-002.jpg', 'image-003.jpg', 'image-004.jpg']) {
+    await upload(app, cookie, `import_files/${filename}`, await fixture(`import_files/${filename}`));
+  }
+  const pending = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+  assert.match(await pending.text(), /^progress\n/);
+  assert.deepEqual(catalog.read(), []);
+  const success = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+  assert.equal(await success.text(), 'success\n');
+  const items = catalog.read();
+  assert.deepEqual(items.map(item => item.images?.length), [1, 1, 2]);
+  const image = items[2]!.images[1]!;
+  assert.equal(image.url, `/api/catalog-images/${image.id}`);
+  assert.deepEqual(catalog.readImage(image.id), {
+    contentType: 'image/jpeg', data: new Uint8Array(await fixture('import_files/image-004.jpg')),
+  });
+  assert.notEqual(items[0]!.images[0]!.id, items[1]!.images[0]!.id);
+});
+
+test('Пустое значение справочного свойства из фактической выгрузки не выдаётся за название или идентификатор', async (t) => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  const xml = (await fixture('content.xml')).toString('utf8')
+    .replace('<Значение>00000000-0000-4000-8000-000000000023</Значение>', '<Значение />');
+  await upload(app, cookie, 'import.xml', xml);
+  await uploadImages(app, cookie, ['image-001.jpg', 'image-002.jpg', 'image-003.jpg', 'image-004.jpg']);
+  await completeImport(app, cookie, 'import.xml');
+  assert.deepEqual(catalog.read()[2]!.properties, []);
+});
+
+test('Полный обмен обновляет переданное содержимое, сохраняет пропущенные поля и не оставляет старые ссылки на фото', async (t) => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  const xml = (await fixture('content.xml')).toString('utf8');
+  await upload(app, cookie, 'import.xml', xml);
+  await uploadImages(app, cookie, ['image-001.jpg', 'image-002.jpg', 'image-003.jpg', 'image-004.jpg']);
+  await completeImport(app, cookie, 'import.xml');
+  const previous = catalog.read();
+  const oldImage = previous[2]!.images[0]!;
+  // Контролируемая вариация полного образца; это не подтверждение контракта частичного обмена.
+  const changed = xml.replace('<Описание>Описание товара А</Описание>', '<Описание />')
+    .replace('<Описание>Описание товара Б</Описание>', '<Описание>Новое описание Б</Описание>')
+    .replace('<Значение>00000000-0000-4000-8000-000000000020</Значение>', '<Значение>00000000-0000-4000-8000-000000000021</Значение>')
+    .replace('<Значение>00000000-0000-4000-8000-000000000023</Значение>', '<Значение />')
+    .replace('<Картинка>import_files/image-004.jpg</Картинка>', '');
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await upload(app, cookie, 'import.xml', changed);
+  // Заменённые байты под тем же именем файла должны опубликоваться только вместе с карточкой.
+  const replacement = await fixture('import_files/image-001.jpg');
+  await upload(app, cookie, 'import_files/image-003.jpg', replacement);
+  const staged = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+  assert.match(await staged.text(), /^progress\n/);
+  assert.deepEqual(catalog.read(), previous);
+  assert.deepEqual(catalog.readImage(oldImage.id)?.data, new Uint8Array(await fixture('import_files/image-003.jpg')));
+  const success = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+  assert.equal(await success.text(), 'success\n');
+  const updated = catalog.read();
+  assert.equal(updated[0]!.description, null);
+  assert.deepEqual(updated[0]!.properties[0]!.values, ['Марка Б']);
+  assert.equal(updated[1]!.description, 'Новое описание Б');
+  assert.deepEqual(updated[2]!.properties, []);
+  assert.equal(updated[2]!.images.length, 1);
+  assert.deepEqual(catalog.readImage(updated[2]!.images[0]!.id)?.data, new Uint8Array(replacement));
+  assert.equal(catalog.readImage(oldImage.id), null);
+  assert.equal(catalog.readImage(previous[2]!.images[1]!.id), null);
+  const omitted = changed.replace(/<Описание[\s\S]*?<\/Описание>|<Описание\s*\/>/g, '')
+    .replace(/<ЗначенияСвойств>[\s\S]*?<\/ЗначенияСвойств>/g, '')
+    .replace(/<Картинка>[\s\S]*?<\/Картинка>/g, '');
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await upload(app, cookie, 'import.xml', omitted);
+  await completeImport(app, cookie, 'import.xml');
+  const content = () => catalog.read().map(({ description, properties, images }) => ({ description, properties, images }));
+  assert.deepEqual(content(), updated.map(({ description, properties, images }) => ({ description, properties, images })));
+});
+
+test('Ошибочное содержимое, недостающее фото и неподтверждённое частичное сообщение сохраняют карточки, фото и время', async (t) => {
+  const catalog = createCatalogStore();
+  t.after(() => catalog.close());
+  const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
+  const cookie = await beginExchange(app);
+  const xml = (await fixture('content.xml')).toString('utf8');
+  await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await upload(app, cookie, 'import.xml', xml);
+  await uploadImages(app, cookie, ['image-001.jpg', 'image-002.jpg', 'image-003.jpg', 'image-004.jpg']);
+  await completeImport(app, cookie, 'import.xml');
+  const previous = catalog.read();
+  const imageId = previous[0]!.images[0]!.id;
+  const image = catalog.readImage(imageId);
+  for (const [name, changed, badImage] of [
+    ['неизвестное свойство', xml.replace('<Ид>00000000-0000-4000-8000-000000000012</Ид><Значение>', '<Ид>unknown</Ид><Значение>'), false],
+    ['неизвестное значение', xml.replace('<Значение>00000000-0000-4000-8000-000000000023</Значение>', '<Значение>unknown</Значение>'), false],
+    ['дублированное описание', xml.replace('<Описание />', '<Описание /><Описание />'), false],
+    ['внешний адрес фото', xml.replace('import_files/image-004.jpg', 'https://example.org/picture.jpg'), false],
+    ['выход из каталога', xml.replace('import_files/image-004.jpg', 'import_files/../picture.jpg'), false],
+    ['отсутствующий файл', xml.replace('import_files/image-004.jpg', 'import_files/missing.jpg'), false],
+    ['HTML вместо изображения', xml, true],
+    ['неподтверждённый сигнал удаления всех фото', xml.replace('<Картинка>import_files/image-004.jpg</Картинка>', '<Картинка />'), false],
+    ['частичное сообщение', xml.replace('СодержитТолькоИзменения="false"', 'СодержитТолькоИзменения="true"'), false],
+  ] as const) {
+    await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+    await upload(app, cookie, 'import.xml', changed.replace('Описание товара А', 'Не должно опубликоваться'));
+    if (badImage) await upload(app, cookie, 'import_files/image-004.jpg', '<html>not an image</html>');
+    let response = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+    if (response.status === 200) {
+      assert.match(await response.text(), /^progress\n/);
+      response = await app.request(endpoint + 'import&filename=import.xml', { headers: { Cookie: cookie } });
+    }
+    assert.equal(response.status, 422, name);
+    assert.match(await response.text(), /^failure\n/);
+    assert.deepEqual(catalog.read(), previous, name);
+    assert.deepEqual(catalog.readImage(imageId), image, name);
+  }
 });
 
 test('Повреждённый или несовместимый XML сохраняет последние успешные товары и их ненулевое время обновления', async (t) => {
@@ -95,6 +267,7 @@ test('Повреждённый или несовместимый XML сохра�
   const cookie = await beginExchange(app);
   const xml = (await fixture('import.xml')).toString('utf8');
   await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await uploadImages(app, cookie);
   await upload(app, cookie, 'import.xml', xml);
   await completeImport(app, cookie, 'import.xml');
   const previous = catalog.read();
@@ -136,6 +309,7 @@ test('Опубликованный контракт сохраняется по�
     const app = await startPortal(t, { catalogStore: first, exchange: { credentials: exchangeCredentials } });
     const cookie = await beginExchange(app);
     await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+    await uploadImages(app, cookie);
     await upload(app, cookie, 'import.xml', await fixture('import.xml'));
     await completeImport(app, cookie, 'import.xml');
     published = first.read();
@@ -144,9 +318,12 @@ test('Опубликованный контракт сохраняется по�
   const reopened = createCatalogStore(databasePath);
   try {
     assert.deepEqual(reopened.read(), published);
+    const image = published[2]!.images[0]!;
+    assert.deepEqual(reopened.readImage(image.id)?.data, new Uint8Array(await fixture('import_files/image-001.jpg')));
     const app = await startPortal(t, { catalogStore: reopened, exchange: { credentials: exchangeCredentials } });
     const cookie = await beginExchange(app);
     await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+    await uploadImages(app, cookie);
     await upload(app, cookie, 'import.xml', await fixture('import.xml'));
     await completeImport(app, cookie, 'import.xml');
     assert.deepEqual(reopened.read().map(item => [item.productId, item.name, item.unit]), published.map(item => [item.productId, item.name, item.unit]));
@@ -165,6 +342,7 @@ test('Повторная передача того же каталога в но
   const xml = await fixture('import.xml');
   const first = await beginExchange(app);
   await app.request(endpoint + 'init', { headers: { Cookie: first } });
+  await uploadImages(app, first);
   await upload(app, first, 'import.xml', xml);
   await completeImport(app, first, 'import.xml');
   const published = catalog.read();
@@ -187,6 +365,7 @@ test('Полная выгрузка добавляет и обновляет т�
   const cookie = await beginExchange(app);
   const xml = (await fixture('import.xml')).toString('utf8');
   await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
+  await uploadImages(app, cookie);
   await upload(app, cookie, 'import.xml', xml);
   await completeImport(app, cookie, 'import.xml');
   const previous = catalog.read();
@@ -217,14 +396,15 @@ test('Полная выгрузка добавляет и обновляет т�
   assert.equal(published[3]?.updatedAt.product, '2026-11-20T18:01:00.000Z');
 });
 
-test('Сеанс принимает 162 изображения фактического комплекта и два XML без публикации изображений', async (t) => {
+test('Сеанс вмещает 162 изображения фактического комплекта и два XML, публикует только связанные изображения', async (t) => {
   const catalog = createCatalogStore();
   t.after(() => catalog.close());
   const app = await startPortal(t, { catalogStore: catalog, exchange: { credentials: exchangeCredentials } });
   const cookie = await beginExchange(app);
   await app.request(endpoint + 'init', { headers: { Cookie: cookie } });
   // Проверяется вместимость сеанса по фактическому числу файлов. Это не тест декодирования JPEG.
-  for (let index = 0; index < 162; index++) await upload(app, cookie, `import_files/image-${index}.jpg`, new Uint8Array([0xff, 0xd8, 0xff, 0xd9]));
+  const image = await fixture('import_files/image-001.jpg');
+  for (let index = 1; index <= 162; index++) await upload(app, cookie, `import_files/image-${String(index).padStart(3, '0')}.jpg`, image);
   await upload(app, cookie, 'import.xml', await fixture('import.xml'));
   await completeImport(app, cookie, 'import.xml');
   await upload(app, cookie, 'offers.xml', await fixture('offers.xml'));

@@ -130,7 +130,16 @@ export function createExchange(options: ExchangeOptions, catalog: CatalogStore) 
         file.parsed = parseCommerceMl(Buffer.concat(file.parts));
         return reply(response, 200, 'progress\nXML проверен; следующий запрос завершит обработку');
       }
-      catalog.publish(file.parsed);
+      const images = new Map<string, Uint8Array>();
+      if (file.parsed.kind === 'catalog') {
+        for (const product of file.parsed.products) {
+          for (const path of product.imagePaths ?? []) {
+            const image = session.files.get(path);
+            if (image && !images.has(path)) images.set(path, Buffer.concat(image.parts));
+          }
+        }
+      }
+      catalog.publish(file.parsed, images);
       file.imported = true;
       return reply(response, 200, 'success');
     } catch (error) {

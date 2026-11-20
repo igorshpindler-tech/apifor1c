@@ -73,7 +73,8 @@ export async function createPortal(options: PortalOptions = {}) {
   const server = createServer((request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
-    response.setHeader('Referrer-Policy', 'no-referrer');
+    // no-referrer превращает Origin браузерной POST-формы в null, ломая проверку своего источника.
+    response.setHeader('Referrer-Policy', 'same-origin');
     void handle(request, response).catch(error => {
       const status = error instanceof RequestError ? error.status : 400;
       const message = error instanceof RequestError ? error.message : 'Неверный запрос';
@@ -136,6 +137,16 @@ export async function createPortal(options: PortalOptions = {}) {
       return path === '/logout' ? redirect(response, '/login') : sendJson(response, 200, { ok: true });
     }
     if (path === '/api/session') return sendJson(response, 200, { user, counterparty: access.counterpartyForUser(user) });
+    if (path.startsWith('/api/catalog-images/')) {
+      access.catalogContext(user);
+      if (request.method !== 'GET') throw new RequestError(405, 'Метод не поддерживается');
+      const id = path.slice('/api/catalog-images/'.length);
+      const image = /^[a-f0-9]{64}$/.test(id) ? catalogStore.readImage(id) : null;
+      if (!image) throw new RequestError(404, 'Изображение не найдено');
+      response.writeHead(200, { 'Content-Type': image.contentType, 'Cache-Control': 'no-store' });
+      response.end(image.data);
+      return;
+    }
     const resourcePath = path.replace(/^\/api(?=\/)/, '');
     if (resourcePath === '/access' || resourcePath.startsWith('/access/')) {
       if (user.role !== 'staff') throw new RequestError(403, 'Требуются права сотрудника');

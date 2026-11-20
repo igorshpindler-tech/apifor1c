@@ -16,13 +16,15 @@ test('Сотрудник входит и получает свой контек�
   assert.deepEqual(Object.keys(context.user).sort(), ['counterpartyId', 'id', 'login', 'role']);
 });
 
-test('Вход и изменение доступа отклоняют запрос с чужого сайта', async (t) => {
+test('Вход и изменение доступа отклоняют запрос с чужого сайта или без подтверждённого источника', async (t) => {
   const app = await startPortal(t);
-  const crossSite = await app.request('/api/login', {
-    ...json(staffCredentials), headers: { 'Content-Type': 'application/json', Origin: 'https://foreign.example' },
-  });
-  assert.equal(crossSite.status, 403);
-  assert.equal(crossSite.headers.get('set-cookie'), null);
+  for (const origin of ['https://foreign.example', 'null', '']) {
+    const crossSite = await app.request('/api/login', {
+      ...json(staffCredentials), headers: { 'Content-Type': 'application/json', Origin: origin, Referer: app.origin + '/login' },
+    });
+    assert.equal(crossSite.status, 403);
+    assert.equal(crossSite.headers.get('set-cookie'), null);
+  }
   const login = await app.request('/api/login', json(staffCredentials));
   const cookie = sessionCookie(login);
   const change = await app.request('/api/access/counterparties', {

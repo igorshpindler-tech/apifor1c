@@ -1,5 +1,5 @@
 import { SaxesParser } from 'saxes';
-import type { CatalogEntry } from './catalog.ts';
+import type { CatalogEntry, CatalogProperty } from './catalog.ts';
 import { RequestError } from './errors.ts';
 
 const namespace = 'urn:1C.ru:commerceml_210';
@@ -13,7 +13,7 @@ interface Element {
 export interface CatalogImport {
   kind: 'catalog';
   catalogId: string;
-  products: CatalogEntry[];
+  products: (CatalogEntry & { description?: string | null; properties?: CatalogProperty[]; imagePaths?: string[] })[];
 }
 export interface OffersImport {
   kind: 'offers';
@@ -77,6 +77,16 @@ function child(node: Element, name: string): Element {
   return matches[0]!;
 }
 
+function optionalChild(node: Element, name: string): Element | undefined {
+  if (!node.children.some(entry => entry.name === name)) return undefined;
+  return child(node, name);
+}
+
+function textValue(node: Element, limit: number): string {
+  if (node.text.length > limit || node.children.length) invalid(`Неверное значение ${node.name}`);
+  return node.text.trim();
+}
+
 function value(node: Element, name: string, limit = 256): string {
   const field = child(node, name);
   const text = field.text.trim();
@@ -93,6 +103,52 @@ function attribute(node: Element, name: string, limit = 256): string {
 const productFields = ['Ид', 'Артикул', 'Код', 'Наименование', 'БазоваяЕдиница', 'Группы', 'Категория', 'Описание',
   'Картинка', 'СтавкиНалогов', 'ЗначенияРеквизитов', 'ЗначенияСвойств', 'Вес', 'Страна', 'Штрихкод'];
 
+function propertyDefinitions(classifier: Element) {
+  const definitions = new Map<string, { name: string; values: Map<string, string> }>();
+  const properties = optionalChild(classifier, 'Свойства');
+  if (!properties) return definitions;
+  onlyChildren(properties, ['Свойство']);
+  for (const property of properties.children) {
+    onlyChildren(property, ['Ид', 'Наименование', 'ТипЗначений', 'ВариантыЗначений', 'ДляТоваров']);
+    const id = value(property, 'Ид');
+    if (definitions.has(id)) invalid('Повторный идентификатор свойства');
+    if (value(property, 'ТипЗначений') !== 'Справочник') invalid('Тип свойства не подтверждён образцом УНФ');
+    const variants = child(property, 'ВариантыЗначений');
+    onlyChildren(variants, ['Справочник']);
+    const values = new Map<string, string>();
+    for (const variant of variants.children) {
+      onlyChildren(variant, ['ИдЗначения', 'Значение']);
+      const valueId = value(variant, 'ИдЗначения');
+      if (values.has(valueId)) invalid('Повторный идентификатор значения свойства');
+      values.set(valueId, value(variant, 'Значение', 4000));
+    }
+    definitions.set(id, { name: value(property, 'Наименование', 1000), values });
+  }
+  return definitions;
+}
+
+function productProperties(node: Element, definitions: ReturnType<typeof propertyDefinitions>): CatalogProperty[] {
+  onlyChildren(node, ['ЗначенияСвойства']);
+  const ids = new Set<string>();
+  return node.children.flatMap(property => {
+    onlyChildren(property, ['Ид', 'Значение']);
+    const id = value(property, 'Ид');
+    const definition = definitions.get(id);
+    if (!definition || ids.has(id)) invalid('Неизвестное или повторное свойство товара');
+    ids.add(id);
+    const entries = property.children.filter(entry => entry.name === 'Значение');
+    if (!entries.length) invalid('Не передано значение свойства товара');
+    const values = entries.flatMap(entry => {
+      const id = textValue(entry, 256);
+      if (!id) return [];
+      const label = definition.values.get(id);
+      if (label === undefined) invalid('Неизвестное значение свойства товара');
+      return [label];
+    });
+    return values.length ? [{ id, name: definition.name, values }] : [];
+  });
+}
+
 export function parseCommerceMl(data: Uint8Array): CommerceMlImport {
   const root = parseXml(data);
   onlyChildren(root, ['Классификатор', 'Каталог', 'ПакетПредложений']);
@@ -105,7 +161,9 @@ export function parseCommerceMl(data: Uint8Array): CommerceMlImport {
   onlyChildren(catalog, ['Ид', 'ИдКлассификатора', 'Наименование', 'Владелец', 'Товары']);
   const catalogId = value(catalog, 'Ид');
   const classifierId = value(catalog, 'ИдКлассификатора');
-  if (value(child(root, 'Классификатор'), 'Ид') !== classifierId) invalid('Не совпадает идентификатор классификатора');
+  const classifier = child(root, 'Классификатор');
+  if (value(classifier, 'Ид') !== classifierId) invalid('Не совпадает идентификатор классификатора');
+  const definitions = propertyDefinitions(classifier);
   const collection = child(catalog, 'Товары');
   onlyChildren(collection, ['Товар']);
   const identities = new Set<string>();
@@ -116,7 +174,20 @@ export function parseCommerceMl(data: Uint8Array): CommerceMlImport {
     if (productId.includes('#') || identities.has(productId)) invalid('Неоднозначный идентификатор товара');
     identities.add(productId);
     const unit = child(product, 'БазоваяЕдиница');
+    const description = optionalChild(product, 'Описание');
+    const properties = optionalChild(product, 'ЗначенияСвойств');
+    const images = product.children.filter(node => node.name === 'Картинка');
+    const imagePaths = images.map(image => {
+      const path = textValue(image, 240);
+      if (!/^import_files\/[\p{L}\p{N}_.\-/]+\.(?:jpe?g|png|gif)$/iu.test(path)
+        || path.split('/').some(part => !part || part === '.' || part === '..')) invalid('Недопустимый путь изображения');
+      return path;
+    });
+    if (new Set(imagePaths).size !== imagePaths.length) invalid('Повторное изображение товара');
     return { productId, variantId: null, name: value(product, 'Наименование', 1000),
+      ...(description ? { description: textValue(description, 100_000) || null } : {}),
+      ...(properties ? { properties: productProperties(properties, definitions) } : {}),
+      ...(images.length ? { imagePaths } : {}),
       unit: { id: attribute(unit, 'Код', 64), name: attribute(unit, 'НаименованиеПолное') } };
   });
   return { kind: 'catalog', catalogId, products };
