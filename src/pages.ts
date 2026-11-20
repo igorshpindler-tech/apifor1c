@@ -1,0 +1,66 @@
+import type { AccessDirectory, Counterparty, UserIdentity } from './access.ts';
+import type { CatalogItem } from './catalog.ts';
+
+export function escapeHtml(value: string) {
+  return value.replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!);
+}
+
+export function page(title: string, content: string, user?: UserIdentity | null) {
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>${escapeHtml(title)} · B2B-каталог</title><link rel="stylesheet" href="/styles.css"></head>
+    <body><header class="topbar"><a class="brand" href="/"><span class="brand-mark">К</span> B2B-каталог</a>
+    ${user ? `<nav aria-label="Главная навигация"><a href="${user.role === 'staff' ? '/access' : '/catalog'}">${user.role === 'staff' ? 'Управление доступом' : 'Каталог'}</a><span class="username">${escapeHtml(user.login)}</span><form action="/logout" method="post"><button class="text-button">Выйти</button></form></nav>` : '<span class="topbar-note">Для действующих контрагентов</span>'}</header>
+    <main class="page">${content}</main><footer>Доступ предоставляется после проверки контрагента.</footer></body></html>`;
+}
+
+export function loginPage() {
+  return page('Вход', `<div class="login-layout"><section class="introduction"><p class="eyebrow">Портал контрагентов</p>
+    <h1>Ваш доступ<br>к каталогу компании.</h1><p class="lead">Общий ассортимент, карточки товаров и условия вашего контрагента в одном месте.</p>
+    <div class="intro-note"><span class="note-line"></span><p>Войдите с данными, которые вам передал сотрудник компании.</p></div></section>
+    <section class="panel login-panel" aria-labelledby="login-title"><p class="eyebrow">Личный доступ</p><h2 id="login-title">Войти в каталог</h2>
+    <form action="/login" method="post" class="stack"><label>Логин<input name="login" autocomplete="username" required maxlength="64" autofocus></label>
+    <label>Пароль<input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>
+    <button class="primary">Войти</button></form><p class="help">Нет доступа? Обратитесь к сотруднику компании, который ведёт вашего контрагента.</p></section></div>`);
+}
+
+export function catalogPage(items: CatalogItem[], counterparty: Counterparty, user: UserIdentity) {
+  return page('Каталог', `<div class="page-heading"><div><p class="eyebrow">${escapeHtml(counterparty.name)}</p><h1>Каталог товаров</h1>
+    <p class="lead">Публикуемый ассортимент компании</p></div><span class="badge">Демонстрационные данные</span></div>
+    <div class="section-heading"><h2>Все товары</h2><span>${items.length} поз.</span></div>
+    <div class="product-grid">${items.map(item => `<article class="panel product"><div class="product-symbol" aria-hidden="true">К</div>
+      <p class="eyebrow">${escapeHtml(item.unit.name)}</p><h2><a href="/catalog/${encodeURIComponent(item.productId)}">${escapeHtml(item.name)}</a></h2>
+      <p class="muted">Цена не передана</p><a class="card-link" href="/catalog/${encodeURIComponent(item.productId)}">Открыть карточку</a></article>`).join('') || '<p class="empty">Опубликованных товаров пока нет.</p>'}</div>`, user);
+}
+
+export function productPage(item: CatalogItem, counterparty: Counterparty, user: UserIdentity) {
+  return page(item.name, `<a class="back-link" href="/catalog">Вернуться в каталог</a><div class="page-heading"><div>
+    <p class="eyebrow">${escapeHtml(counterparty.name)}</p><h1>${escapeHtml(item.name)}</h1></div><span class="badge">Демонстрационные данные</span></div>
+    <section class="panel detail"><h2>Сведения о товаре</h2><dl><div><dt>Единица измерения</dt><dd>${escapeHtml(item.unit.name)}</dd></div>
+    <div><dt>Цена контрагента</dt><dd class="muted">Цена не передана</dd></div><div><dt>Доступный остаток</dt><dd class="muted">Нет сведений об остатке</dd></div></dl></section>`, user);
+}
+
+export function errorPage(message: string, user?: UserIdentity | null) {
+  return page('Доступ и состояние', `<section class="panel message"><p class="eyebrow">B2B-каталог</p><h1>${escapeHtml(message)}</h1>
+    <a class="button-link" href="${user?.role === 'staff' ? '/access' : '/login'}">${user?.role === 'staff' ? 'Управление доступом' : 'Перейти ко входу'}</a></section>`, user);
+}
+
+export function accessPage(directory: AccessDirectory, user: UserIdentity) {
+  return page('Управление доступом', `<div class="page-heading"><div><p class="eyebrow">Рабочее место сотрудника</p>
+    <h1>Управление доступом</h1><p class="lead">Проверьте контрагента, создайте пользователя и предоставьте ему доступ.</p></div></div>
+    <div class="access-grid"><section class="panel"><h2>Добавить контрагента</h2><form action="/access/counterparties" method="post" class="stack spaced">
+    <label>Название контрагента<input name="name" required minlength="2" maxlength="160"></label>
+    <label class="checkbox"><input type="checkbox" name="verified"> Действующий контрагент проверен</label>
+    <button class="primary">Добавить контрагента</button></form></section>
+    <section class="panel"><h2>Создать пользователя</h2><form action="/access/users" method="post" class="stack spaced">
+    <label>Контрагент<select name="counterpartyId" required><option value="">Выберите контрагента</option>${directory.counterparties.map(company => `<option value="${escapeHtml(company.id)}">${escapeHtml(company.name)}</option>`).join('')}</select></label>
+    <label>Логин<input name="login" required minlength="3" maxlength="64" autocomplete="off"></label>
+    <label>Пароль<input type="password" name="password" required minlength="12" maxlength="256" autocomplete="new-password"></label>
+    <p class="muted small">Не менее 12 символов. Передайте данные пользователю согласованным с ним способом.</p>
+    <button class="primary" ${directory.counterparties.length ? '' : 'disabled'}>Создать пользователя</button></form></section></div>
+    <section class="panel spaced"><h2>Контрагенты</h2><div class="table-scroll"><table><thead><tr><th>Название</th><th>Проверка</th><th>Действие</th></tr></thead><tbody>${directory.counterparties.map(company => `<tr><td>${escapeHtml(company.name)}</td><td><span class="badge">${company.verified ? 'Проверен' : 'Ожидает проверки'}</span></td><td>${company.verified ? '' : `<form action="/access/counterparties/${encodeURIComponent(company.id)}/verify" method="post"><button class="secondary">Подтвердить проверку</button></form>`}</td></tr>`).join('') || '<tr><td colspan="3">Контрагенты ещё не добавлены.</td></tr>'}</tbody></table></div></section>
+    <section class="panel spaced"><h2>Пользователи портала</h2><div class="table-scroll"><table><thead><tr><th>Логин</th><th>Контрагент</th><th>Доступ</th><th>Действие</th></tr></thead><tbody>${directory.users.map(person => {
+      const company = directory.counterparties.find(entry => entry.id === person.counterpartyId);
+      return `<tr><td>${escapeHtml(person.login)}</td><td>${escapeHtml(company?.name ?? 'Не назначен')}</td><td>${person.accessGranted ? 'Предоставлен' : 'Не предоставлен'}</td><td><form action="/access/users/${encodeURIComponent(person.id)}/${person.accessGranted ? 'revoke' : 'grant'}" method="post"><button class="secondary" ${!person.accessGranted && !company?.verified ? 'disabled' : ''}>${person.accessGranted ? 'Отозвать доступ' : 'Предоставить доступ'}</button></form></td></tr>`;
+    }).join('') || '<tr><td colspan="4">Пользователи ещё не созданы.</td></tr>'}</tbody></table></div></section>`, user);
+}
